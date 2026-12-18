@@ -41,7 +41,7 @@ class Metrics:
 
         self.choice_count += int(choices.sum().item())
 
-    def result(self) -> dict:
+    def result(self) -> dict[str, float | int]:
         if self.choice_count == 0:
             raise ValueError(
                 "No states with multiple legal actions "

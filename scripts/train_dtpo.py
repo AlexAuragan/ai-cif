@@ -14,6 +14,7 @@ from time import perf_counter
 from zoneinfo import ZoneInfo
 
 import torch
+import wandb
 from dotenv import load_dotenv
 from showdown_sdk.classes.client import Client
 from showdown_sdk.classes.combat_handler import SimpleHeuristicsCombatHandler
@@ -23,7 +24,6 @@ from showdown_sdk.exceptions import (
     SDKTimeoutError,
 )
 
-import wandb
 from ai_cif.dtpo.config import DTPOConfig
 from ai_cif.dtpo.features import tree_feature_dim
 from ai_cif.dtpo.policy import DecisionTreePolicy
@@ -695,7 +695,9 @@ async def train(
     torch.manual_seed(training_config.team_seed)
 
     device = torch.device("cuda")
-    feature_count = tree_feature_dim(tensorizer.max_history)
+    feature_count = tree_feature_dim(
+        tensorizer.max_history, schema_version=tensorizer.schema_version
+    )
 
     policy = DecisionTreePolicy(
         action_count=10,

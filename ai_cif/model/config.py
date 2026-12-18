@@ -49,3 +49,8 @@ class ModelConfig:
     action_count: int = 10
 
     seed: int = 42
+
+    # Architecture/output compatibility. These remain after ``seed`` so
+    # existing positional construction preserves all pre-existing fields.
+    transformer_version: int = 2
+    bounded_value_output: bool = False

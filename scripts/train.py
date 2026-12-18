@@ -13,6 +13,7 @@ from time import perf_counter
 from zoneinfo import ZoneInfo
 
 import torch
+import wandb
 from dotenv import load_dotenv
 from showdown_sdk.classes.client import Client
 from showdown_sdk.exceptions import (
@@ -24,14 +25,10 @@ from showdown_sdk.models.sdk.team_generators.team_generator import (
     BaseTeamGenerator,
 )
 
-import wandb
 from ai_cif.inference.combat_handler import AsyncNeuralCombatHandler
 from ai_cif.model.config import ModelConfig
 from ai_cif.model.model import BattleModel, TransformerBattleModel
-from ai_cif.training.combat_handler import (
-    AsyncSemiRandomCombatHandler,
-    AsyncTrainingCombatHandler,
-)
+from ai_cif.training.combat_handler import AsyncTrainingCombatHandler
 from ai_cif.training.configs import PoolConfig, RunningConfig, TrainingConfig
 from ai_cif.training.ppo import PPOConfig, ppo_update
 from ai_cif.training.rewards import RewardConfig, breakdown_for
@@ -49,7 +46,13 @@ from ai_cif.vectorization.tensorizer import (
     WEATHER_VOCAB_SIZE,
     BattleTensorizer,
 )
-from scripts.utils.battles import outcome_for, run_battle, team_generators
+from scripts.utils.battles import (
+    SeededAsyncSemiRandomCombatHandler,
+    SeededAsyncTrainingCombatHandler,
+    outcome_for,
+    run_battle,
+    team_generators,
+)
 from scripts.utils.config import (
     MODEL_TYPES,
     POOL_TYPES,
@@ -73,7 +76,12 @@ from scripts.utils.gpu import (
     stop_response_pump,
 )
 from scripts.utils.model import create_model, load_checkpoint, save_checkpoint
-from scripts.utils.multithreading import split_battles
+from scripts.utils.multithreading import lane_seed, split_battles, worker_seed
+from scripts.utils.seeding import (
+    capture_rng_state,
+    restore_rng_state,
+    seed_everything,
+)
 
 load_dotenv()
 
@@ -145,6 +153,59 @@ MODEL_CONFIG = ModelConfig(
 )
 
 
+def _rollout_process_initializer(
+    torch_threads: int,
+    request_queue: ProcessQueue,
+    response_queues: list[ProcessQueue],
+    shared_buffer: SharedBattleBuffer,
+    base_seed: int | None,
+) -> None:
+    gpu_worker_initializer(
+        torch_threads, request_queue, response_queues, shared_buffer
+    )
+    if base_seed is not None:
+        seed_everything(base_seed)
+
+
+def _save_training_checkpoint(
+    *,
+    path: Path,
+    model: BattleModel | TransformerBattleModel,
+    optimizer: torch.optim.Optimizer,
+    iteration: int,
+    tensorizer: BattleTensorizer,
+) -> None:
+    rng_state = capture_rng_state()
+    try:
+        save_checkpoint(
+            path=path,
+            model=model,
+            optimizer=optimizer,
+            iteration=iteration,
+            tensorizer=tensorizer,
+            extra_payload={"rng_state": rng_state},
+        )
+    finally:
+        # Checkpoint validation/serialization must not advance training RNGs.
+        restore_rng_state(rng_state)
+
+
+def _restore_checkpoint_rng_state(path: Path, *, fallback_seed: int) -> None:
+    """Restore after model/optimizer initialization, never before it."""
+    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    if isinstance(checkpoint, dict) and checkpoint.get("rng_state") is not None:
+        restore_rng_state(checkpoint["rng_state"])
+        return
+
+    print(
+        f"Warning: {path} has no RNG state; resumed Python/Torch streams "
+        "will be deterministic from the run seed but not an exact continuation"
+    )
+    seed_everything(fallback_seed)
+    # The phase-specific worker and lane seeds still make a resumed rollout
+    # reproducible without replaying the discarded outcomes of earlier runs.
+
+
 @dataclass
 class RolloutRuntime:
     pool: ProcessPoolExecutor
@@ -161,6 +222,7 @@ def create_rollout_runtime(
     device: torch.device,
     running_config: RunningConfig,
     tensorizer: BattleTensorizer,
+    run_seed: int | None = None,
 ) -> RolloutRuntime:
     slot_count = running_config.workers * running_config.battle_lanes
 
@@ -192,12 +254,13 @@ def create_rollout_runtime(
     pool = ProcessPoolExecutor(
         max_workers=running_config.workers,
         mp_context=context,
-        initializer=gpu_worker_initializer,
+        initializer=_rollout_process_initializer,
         initargs=(
             running_config.threads,
             request_queue,
             response_queues,
             shared_buffer,
+            run_seed,
         ),
     )
 
@@ -371,13 +434,18 @@ async def _rollout_lane(
         stats=inference_stats,
     )
 
-    handler = AsyncTrainingCombatHandler(tensorizer=tensorizer, infer=infer)
+    policy_seed = lane_seed(
+        run_seed=team_seed, phase_id=phase_id, slot_index=slot_index
+    )
+    handler = SeededAsyncTrainingCombatHandler(
+        tensorizer=tensorizer, infer=infer, seed=policy_seed
+    )
 
     neural_client = Client(url, combat_handler=handler)
     random_client = Client(
         url,
-        combat_handler=AsyncSemiRandomCombatHandler(
-            random_share=pool_config.semi_random_share
+        combat_handler=SeededAsyncSemiRandomCombatHandler(
+            random_share=pool_config.semi_random_share, seed=policy_seed
         ),
     )
 
@@ -430,6 +498,11 @@ async def _rollout_worker_async(
     tensorizer: BattleTensorizer,
     pool_config: PoolConfig,
 ) -> str:
+    seed_everything(
+        worker_seed(
+            run_seed=team_seed, phase_id=phase_id, worker_index=worker_index
+        )
+    )
     lane_counts = split_battles(battles, battle_lanes)
 
     pending: PendingInference = {}
@@ -558,8 +631,11 @@ async def _evaluation_lane(
     neural_client = Client(url, combat_handler=handler)
     random_client = Client(
         url,
-        combat_handler=AsyncSemiRandomCombatHandler(
-            random_share=pool_config.semi_random_share
+        combat_handler=SeededAsyncSemiRandomCombatHandler(
+            random_share=pool_config.semi_random_share,
+            seed=lane_seed(
+                run_seed=team_seed, phase_id=phase_id, slot_index=slot_index
+            ),
         ),
     )
 
@@ -607,6 +683,11 @@ async def _evaluation_worker_async(
     tensorizer: BattleTensorizer,
     pool_config: PoolConfig,
 ) -> tuple[int, int, int]:
+    seed_everything(
+        worker_seed(
+            run_seed=team_seed, phase_id=phase_id, worker_index=worker_index
+        )
+    )
     lane_counts = split_battles(battles, battle_lanes)
     pending: PendingInference = {}
     pump_task = asyncio.create_task(
@@ -830,8 +911,13 @@ async def train(
         f"GPU inference batch wait: {running_config.gpu_batch_wait_ms:.3f} ms"
     )
 
+    # The shared loader constructs the V2 model. Do not construct the legacy
+    # architecture here: its tensor schema is not checkpoint-compatible.
     model = create_model(device, model_config, "transfomer")
     model.eval()
+
+    if args.starting_weights is None:
+        seed_everything(training_config.team_seed)
 
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
     print(f"Model parameters: {parameter_count:,}")
@@ -854,6 +940,10 @@ async def train(
         # since the checkpoint was written.
         for param_group in optimizer.param_groups:
             param_group["lr"] = ppo_config.learning_rate
+
+        _restore_checkpoint_rng_state(
+            args.starting_weights, fallback_seed=training_config.team_seed
+        )
 
         print(
             f"Loaded starting checkpoint {args.starting_weights} "
@@ -898,6 +988,8 @@ async def train(
                 "pool": asdict(pool_config),
                 "training_device": str(device),
                 "rollout_inference_device": str(device),
+                "model_architecture": model.architecture,
+                "tensorizer_schema": f"v{tensorizer.schema_version}",
                 "parameter_count": parameter_count,
             },
         )
@@ -910,10 +1002,15 @@ async def train(
         device=device,
         running_config=running_config,
         tensorizer=tensorizer,
+        run_seed=training_config.team_seed,
     )
 
     runtime_stopped = False
-    phase_id = 0
+    # Reconstruct the uninterrupted phase timeline on resume: fresh runs use
+    # one initial-evaluation phase and each evaluation interval adds one phase.
+    phase_id = (
+        start_iteration + 1 + start_iteration // training_config.eval_interval
+    )
 
     try:
         with tempfile.TemporaryDirectory(
@@ -924,6 +1021,7 @@ async def train(
             best_eval_win_rate = 0
 
             if args.starting_weights is None:
+                phase_id = 0
                 print()
                 print("Initial evaluation")
                 print("------------------")
@@ -1049,6 +1147,7 @@ async def train(
                             device=device,
                             running_config=running_config,
                             tensorizer=tensorizer,
+                            run_seed=training_config.team_seed,
                         )
                         runtime_stopped = False
 
@@ -1309,14 +1408,15 @@ async def train(
                         / f"iteration_{iteration:05d}.pt"
                     )
 
-                    save_checkpoint(
+                    _save_training_checkpoint(
                         path=checkpoint,
                         model=model,
                         optimizer=optimizer,
                         iteration=iteration,
+                        tensorizer=tensorizer,
                     )
 
-                    save_checkpoint(
+                    _save_training_checkpoint(
                         path=(
                             running_config.checkpoint_dir
                             / (args.wandb_name or "local")
@@ -1325,6 +1425,7 @@ async def train(
                         model=model,
                         optimizer=optimizer,
                         iteration=iteration,
+                        tensorizer=tensorizer,
                     )
 
                 if wandb_run is not None:
@@ -1354,7 +1455,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--wandb-group", default=None)
     parser.add_argument("--wandb-id", default=None)
 
-    parser.add_argument("--starting-weights", type=Path, default=None)
+    parser.add_argument(
+        "--starting-weights",
+        type=Path,
+        default=None,
+        help="V2 checkpoint; older tensor schemas/architectures are unsupported",
+    )
     parser.add_argument("--starting-iteration", type=int, default=None)
 
     parser.add_argument("--set-training", nargs="*", default=[])

@@ -5,7 +5,7 @@ import random
 import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import torch
 
@@ -28,12 +28,12 @@ from ai_cif.rl.config import (
 from ai_cif.rl.manifest import load_cached_manifest
 from ai_cif.rl.metrics import Metrics
 from ai_cif.rl.storage import atomic_save
-from ai_cif.vectorization.tensorizer import BattleBatch
+from ai_cif.vectorization.tensorizer import BattleBatch, BattleTensorizer
 
 
 def epoch_pass(
     model, paths: list[Path], *, optimizer: torch.optim.Optimizer | None = None
-) -> dict:
+) -> dict[str, Any]:
     training = optimizer is not None
 
     model.train(training)
@@ -139,16 +139,25 @@ def load_starting_weights(model) -> None:
     print(f"Loaded starting weights from {STARTING_WEIGHTS}")
 
 
-def save_best_checkpoint(model, *, epoch: int, validation: dict) -> None:
+def save_best_checkpoint(
+    model,
+    *,
+    tensorizer: BattleTensorizer,
+    epoch: int,
+    validation: dict[str, Any],
+) -> None:
     atomic_save(
         {
             "model": {
                 name: value.detach().cpu()
                 for name, value in model.state_dict().items()
             },
+            "checkpoint_version": 2,
             "iteration": 0,
+            "architecture": model.architecture,
             "bc_epoch": epoch,
             "model_config": asdict(model.config),
+            "tensorizer": tensorizer.checkpoint_metadata,
             "bc_validation": validation,
             "bc_format": FORMAT,
             "bc_policy": "semi_random",
@@ -185,7 +194,7 @@ def train_model(model_type: Literal["normal", "transformer"]) -> None:
     random.seed(SEED)
     torch.manual_seed(SEED)
 
-    model, _ = create_battle_model(
+    model, tensorizer = create_battle_model(
         device=DEVICE,
         max_history=MAX_HISTORY,
         vocab_gen=VOCAB_GEN,
@@ -257,7 +266,9 @@ def train_model(model_type: Literal["normal", "transformer"]) -> None:
             best_key = key
             stale_epochs = 0
 
-            save_best_checkpoint(model, epoch=epoch, validation=validation)
+            save_best_checkpoint(
+                model, tensorizer=tensorizer, epoch=epoch, validation=validation
+            )
         else:
             stale_epochs += 1
 

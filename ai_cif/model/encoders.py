@@ -12,7 +12,13 @@ from ai_cif.vectorization.tensorizer import (
 
 
 class PokemonEncoder(nn.Module):
-    def __init__(self, config: ModelConfig, numeric_feature_count: int) -> None:
+    def __init__(
+        self,
+        config: ModelConfig,
+        numeric_feature_count: int,
+        *,
+        move_numeric_feature_count: int = MOVE_NUMERIC_DIM,
+    ) -> None:
         super().__init__()
 
         self.species_embedding = nn.Embedding(
@@ -42,7 +48,7 @@ class PokemonEncoder(nn.Module):
             + MOVES_PER_POKEMON * config.move_embedding_dim
             + MOVES_PER_POKEMON * TYPE_COUNT
             + MOVES_PER_POKEMON * MOVE_CATEGORY_COUNT
-            + MOVES_PER_POKEMON * MOVE_NUMERIC_DIM
+            + MOVES_PER_POKEMON * move_numeric_feature_count
             + config.item_embedding_dim
             + config.ability_embedding_dim
             + config.status_embedding_dim

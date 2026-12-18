@@ -6,9 +6,10 @@ import multiprocessing
 import os
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 from itertools import combinations_with_replacement
 from pathlib import Path
+from typing import Any, cast
 
 import torch
 from dotenv import load_dotenv
@@ -26,9 +27,21 @@ from showdown_sdk.models.sdk.team_generators.team_generator import (
 from tqdm import tqdm
 
 from ai_cif.inference.combat_handler import NeuralCombatHandler
-from ai_cif.model.model import create_battle_model
 from scripts.utils.battles import outcome_for, run_battle
+from scripts.utils.model import (
+    checkpoint_file_fingerprint,
+    fingerprinted_checkpoint_label,
+    load_model_checkpoint,
+)
 from scripts.utils.multithreading import split_battles, worker_initializer
+
+"""CPU evaluation.
+
+The historical CSV columns are unchanged. Neural labels now contain their full
+relative checkpoint path and a file-hash prefix, so renamed, overwritten, and
+same-stem checkpoints cannot share results. Legacy name-only neural rows remain
+readable but are intentionally not treated as results for these stable IDs.
+"""
 
 load_dotenv()
 
@@ -54,6 +67,7 @@ CSV_COLUMNS = [
 class Participant:
     name: str
     checkpoint: Path | str
+    fingerprint: str = ""
 
 
 @dataclass(frozen=True)
@@ -94,7 +108,7 @@ class PairResult:
 
 
 def discover_participants(models_dir: Path) -> list[Participant]:
-    checkpoints = sorted(models_dir.glob("*/*.pt"))
+    checkpoints = sorted(models_dir.rglob("*.pt"))
 
     participants = [
         Participant(name="random", checkpoint="random"),
@@ -108,46 +122,48 @@ def discover_participants(models_dir: Path) -> list[Participant]:
                 f"{checkpoint} uses reserved model name '{checkpoint.stem}'"
             )
 
+        fingerprint = checkpoint_file_fingerprint(checkpoint)
         participants.append(
-            Participant(name=checkpoint.stem, checkpoint=checkpoint)
+            Participant(
+                name=fingerprinted_checkpoint_label(
+                    checkpoint, root=models_dir, fingerprint=fingerprint
+                ),
+                checkpoint=checkpoint,
+                fingerprint=fingerprint,
+            )
         )
 
     return participants
 
 
-def load_neural_handler(checkpoint_path: str) -> NeuralCombatHandler:
+@lru_cache(maxsize=16)
+def _load_neural_handler_cached(
+    checkpoint_path: str, fingerprint: str
+) -> NeuralCombatHandler:
     device = torch.device("cpu")
-
-    model, tensorizer = create_battle_model(
-        device=device, max_history=32, vocab_gen=4
-    )
-
-    checkpoint = torch.load(
-        checkpoint_path, map_location=device, weights_only=False
-    )
-
-    if not isinstance(checkpoint, dict):
-        raise TypeError(f"Checkpoint {checkpoint_path!r} must contain a dict")
-
-    if "model" in checkpoint:
-        model_state = checkpoint["model"]
-    else:
-        model_state = checkpoint
-
-    if not isinstance(model_state, dict):
-        raise TypeError(
-            f"Checkpoint {checkpoint_path!r} has invalid model state"
-        )
-
-    model.load_state_dict(model_state)
-    model.eval()
-
+    model, tensorizer, _ = load_model_checkpoint(checkpoint_path, device)
+    del fingerprint  # Part of the cache key: replaced weights cannot be reused.
     return NeuralCombatHandler(
-        model=model, tensorizer=tensorizer, device=device
+        model=cast(Any, model), tensorizer=tensorizer, device=device
     )
 
 
-def create_handler(checkpoint_path: str):
+def load_neural_handler(
+    checkpoint_path: str | Path, *, expected_fingerprint: str | None = None
+) -> NeuralCombatHandler:
+    """Load once per immutable checkpoint identity within each worker."""
+    path = Path(checkpoint_path).resolve()
+    fingerprint = checkpoint_file_fingerprint(path)
+    if expected_fingerprint is not None and fingerprint != expected_fingerprint:
+        raise RuntimeError(
+            f"Checkpoint changed after result IDs were assigned: {path}"
+        )
+    return _load_neural_handler_cached(str(path), fingerprint)
+
+
+def create_handler(
+    checkpoint_path: str, *, expected_fingerprint: str | None = None
+):
     match checkpoint_path:
         case "random":
             return RandomMoveCombatHandler()
@@ -156,7 +172,9 @@ def create_handler(checkpoint_path: str):
         case "SimpleHeuristics":
             return SimpleHeuristicsCombatHandler()
 
-    return load_neural_handler(checkpoint_path)
+    return load_neural_handler(
+        checkpoint_path, expected_fingerprint=expected_fingerprint
+    )
 
 
 async def run_pair_worker_async(
@@ -170,9 +188,15 @@ async def run_pair_worker_async(
     worker_index: int,
     phase_id: int,
     side_offset: int,
+    model_1_fingerprint: str | None = None,
+    model_2_fingerprint: str | None = None,
 ) -> PairResult:
-    handler_1 = create_handler(model_1_path)
-    handler_2 = create_handler(model_2_path)
+    handler_1 = create_handler(
+        model_1_path, expected_fingerprint=model_1_fingerprint
+    )
+    handler_2 = create_handler(
+        model_2_path, expected_fingerprint=model_2_fingerprint
+    )
 
     client_1 = Client(url, combat_handler=handler_1)
     client_2 = Client(url, combat_handler=handler_2)
@@ -291,6 +315,8 @@ def run_pair_worker(
     worker_index: int,
     phase_id: int,
     side_offset: int,
+    model_1_fingerprint: str | None = None,
+    model_2_fingerprint: str | None = None,
 ) -> PairResult:
     return asyncio.run(
         run_pair_worker_async(
@@ -303,6 +329,8 @@ def run_pair_worker(
             worker_index=worker_index,
             phase_id=phase_id,
             side_offset=side_offset,
+            model_1_fingerprint=model_1_fingerprint,
+            model_2_fingerprint=model_2_fingerprint,
         )
     )
 
@@ -357,6 +385,8 @@ async def evaluate_pair_multiprocess(
                     worker_index,
                     phase_id,
                     side_offset,
+                    model_1.fingerprint or None,
+                    model_2.fingerprint or None,
                 ),
             )
         )

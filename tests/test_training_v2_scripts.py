@@ -1,0 +1,205 @@
+"""Cheap checks for the standalone training workflow (no battles/training)."""
+
+import importlib.util
+import json
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT_DIR = ROOT / "scripts" / "training_v2"
+SCRIPT_NAMES = (
+    "01_generate_data.py",
+    "02_train_behavior_cloning.py",
+    "03_warm_oracle_critic.py",
+    "04_train_population.py",
+    "05_evaluate_population.py",
+)
+
+
+def load_script(name: str):
+    spec = importlib.util.spec_from_file_location(
+        "training_v2_test_script", SCRIPT_DIR / name
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class TrainingV2ScriptTests(unittest.TestCase):
+    def test_scripts_compile(self) -> None:
+        for name in SCRIPT_NAMES:
+            with self.subTest(script=name):
+                path = SCRIPT_DIR / name
+                compile(path.read_text(encoding="utf-8"), str(path), "exec")
+
+    def test_help_is_standalone_and_cheap(self) -> None:
+        for name in SCRIPT_NAMES:
+            with self.subTest(script=name):
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT_DIR / name), "--help"],
+                    cwd=ROOT.parent,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("usage:", result.stdout)
+
+    def test_bc_configuration_reaches_manifest_with_smoke_layout(self) -> None:
+        script = load_script("02_train_behavior_cloning.py")
+        from ai_cif.rl import config, manifest, training
+
+        names = (
+            "DATA_DIR",
+            "OUTPUT_DIR",
+            "EPOCHS",
+            "BATCH_SIZE",
+            "TRAIN_BATTLES_PER_SHARE",
+            "VALIDATION_BATTLES_PER_SHARE",
+            "TRAIN_BATTLES",
+            "VALIDATION_BATTLES",
+            "SHARD_BATTLES",
+            "LEARNING_RATE",
+            "PATIENCE",
+            "TARGET_AGREEMENT",
+            "SEED",
+            "STARTING_WEIGHTS",
+            "DEVICE",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            data_dir = Path(directory).resolve()
+            args = SimpleNamespace(
+                data_dir=data_dir,
+                output_dir=data_dir / "output",
+                epochs=1,
+                batch_size=2,
+                train_battles_per_share=1,
+                validation_battles_per_share=1,
+                shard_battles=1,
+                learning_rate=3e-4,
+                patience=1,
+                target_agreement=0.9,
+                seed=123,
+                starting_weights=None,
+                device="cpu",
+            )
+            previous = {
+                (module, name): getattr(module, name)
+                for module in (config, manifest, training)
+                for name in names
+                if hasattr(module, name)
+            }
+            try:
+                script.configure(args)
+                self.assertEqual(manifest.DATA_DIR, data_dir)
+                self.assertEqual(manifest.SEED, 123)
+                self.assertEqual(training.DATA_DIR, data_dir)
+
+                payload = manifest.build_manifest()
+                for split, target in (
+                    ("train", args.train_battles_per_share),
+                    ("validation", args.validation_battles_per_share),
+                ):
+                    shard_names = sorted(manifest._expected_shard_names(split))
+                    for name in shard_names:
+                        (data_dir / name).touch()
+                    payload[split] = shard_names
+                    payload[f"{split}_battles"] = target * len(
+                        config.SEMI_RANDOM_SHARES
+                    )
+                payload["train_battles_per_share"] = 1
+                payload["validation_battles_per_share"] = 1
+                (data_dir / "manifest.json").write_text(
+                    json.dumps(payload), encoding="utf-8"
+                )
+                self.assertTrue(manifest.manifest_is_complete(payload))
+                self.assertEqual(manifest.load_cached_manifest(), payload)
+            finally:
+                for (module, name), value in previous.items():
+                    setattr(module, name, value)
+
+    def test_evaluation_selection_preserves_same_named_checkpoints(
+        self,
+    ) -> None:
+        script = load_script("05_evaluate_population.py")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkpoints = []
+            for member in ("member-1", "member-2"):
+                path = root / member / "iteration_01001.pt"
+                path.parent.mkdir()
+                path.touch()
+                checkpoints.append(path)
+            args = SimpleNamespace(
+                checkpoint=checkpoints,
+                models_dir=None,
+                scores=root / "scores.csv",
+                url=None,
+                fmt="gen4randombattle",
+                battles=1,
+                workers=1,
+                battle_lanes=1,
+                worker_torch_threads=1,
+                gpu_batch_size=2,
+                gpu_batch_wait_ms=0.5,
+                team_seed=42,
+            )
+            observed = {}
+
+            def inspect_command(command, **_kwargs):
+                models_dir = Path(command[command.index("--models-dir") + 1])
+                observed["names"] = sorted(
+                    path.relative_to(models_dir).as_posix()
+                    for path in models_dir.rglob("*.pt")
+                )
+                return SimpleNamespace(returncode=0)
+
+            with (
+                patch.object(script, "parse_args", return_value=args),
+                patch.object(script.os, "chdir"),
+                patch.object(
+                    script.subprocess, "run", side_effect=inspect_command
+                ),
+                self.assertRaises(SystemExit) as exit_context,
+            ):
+                script.main()
+            self.assertEqual(exit_context.exception.code, 0)
+            self.assertEqual(
+                observed["names"],
+                ["001/iteration_01001.pt", "002/iteration_01001.pt"],
+            )
+
+    def test_setuptools_discovers_nested_packages(self) -> None:
+        from setuptools import find_namespace_packages
+
+        pyproject = tomllib.loads(
+            (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        )
+        discovery = pyproject["tool"]["setuptools"]["packages"]["find"]
+        packages = set(
+            find_namespace_packages(
+                where=str(ROOT), include=discovery["include"]
+            )
+        )
+        expected = {
+            "ai_cif",
+            "ai_cif.dtpo",
+            "ai_cif.inference",
+            "ai_cif.model",
+            "ai_cif.rl",
+            "ai_cif.training",
+            "ai_cif.vectorization",
+        }
+        self.assertTrue(expected <= packages, sorted(expected - packages))
+
+
+if __name__ == "__main__":
+    unittest.main()

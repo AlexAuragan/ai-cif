@@ -42,7 +42,7 @@ from showdown_sdk.models.sdk.team_generators.team_generator import (
 )
 from tqdm import tqdm
 
-from ai_cif.model.model import BattleModel, create_battle_model
+from ai_cif.model.model import BattleModel, TransformerBattleModel
 from ai_cif.vectorization.tensorizer import (
     ACTION_COUNT,
     BattleTensorizer,
@@ -50,7 +50,20 @@ from ai_cif.vectorization.tensorizer import (
 )
 from scripts.utils.battles import outcome_for, run_battle
 from scripts.utils.gpu import SharedBattleBuffer
+from scripts.utils.model import (
+    checkpoint_file_fingerprint,
+    fingerprinted_checkpoint_label,
+    load_model_checkpoint,
+)
 from scripts.utils.multithreading import split_battles, worker_initializer
+
+"""GPU evaluation with stable checkpoint identities.
+
+CSV compatibility matches ``eval.py``: neural labels include recursive relative
+paths and file-hash prefixes, while name-only legacy neural rows are not reused.
+All neural participants in one GPU run must use the same tensorizer dimensions
+and history length because they share one inference transport buffer.
+"""
 
 load_dotenv()
 
@@ -84,6 +97,7 @@ class Participant:
     index: int
     name: str
     checkpoint: Path | str
+    fingerprint: str = ""
 
     @property
     def is_neural(self) -> bool:
@@ -161,13 +175,13 @@ _EVAL_SHARED_BUFFER: SharedBattleBuffer | None = None
 
 
 def discover_participants(models_dir: Path) -> list[Participant]:
-    checkpoints = sorted(models_dir.glob("*/*.pt"))
+    checkpoints = sorted(models_dir.rglob("*.pt"))
 
-    raw: list[tuple[str, Path | str]] = [
-        ("random", "random"),
-        ("MaxBasePower", "MaxBasePower"),
-        ("SimpleHeuristics", "SimpleHeuristics"),
-        ("BetterHeuristics", "BetterHeuristics"),
+    raw: list[tuple[str, Path | str, str]] = [
+        ("random", "random", ""),
+        ("MaxBasePower", "MaxBasePower", ""),
+        ("SimpleHeuristics", "SimpleHeuristics", ""),
+        ("BetterHeuristics", "BetterHeuristics", ""),
     ]
 
     for checkpoint in checkpoints:
@@ -175,12 +189,28 @@ def discover_participants(models_dir: Path) -> list[Participant]:
             raise ValueError(
                 f"{checkpoint} uses reserved model name '{checkpoint.stem}'"
             )
-        raw.append((checkpoint.stem, checkpoint))
+        fingerprint = checkpoint_file_fingerprint(checkpoint)
+        raw.append(
+            (
+                fingerprinted_checkpoint_label(
+                    checkpoint, root=models_dir, fingerprint=fingerprint
+                ),
+                checkpoint,
+                fingerprint,
+            )
+        )
 
-    return [
-        Participant(index=index, name=name, checkpoint=checkpoint)
-        for index, (name, checkpoint) in enumerate(raw)
-    ]
+    participants: list[Participant] = []
+    for index, (name, checkpoint, fingerprint) in enumerate(raw):
+        participants.append(
+            Participant(
+                index=index,
+                name=name,
+                checkpoint=checkpoint,
+                fingerprint=fingerprint,
+            )
+        )
+    return participants
 
 
 def load_neural_models(
@@ -188,9 +218,9 @@ def load_neural_models(
     participants: list[Participant],
     required_indices: set[int],
     device: torch.device,
-) -> tuple[dict[int, BattleModel], BattleTensorizer]:
-    tensorizer = BattleTensorizer(max_history=32, vocab_gen=4)
-    models: dict[int, BattleModel] = {}
+) -> tuple[dict[int, BattleModel | TransformerBattleModel], BattleTensorizer]:
+    tensorizer: BattleTensorizer | None = None
+    models: dict[int, BattleModel | TransformerBattleModel] = {}
 
     for participant in participants:
         if participant.index not in required_indices:
@@ -201,34 +231,27 @@ def load_neural_models(
                 "but is not neural"
             )
 
-        model, _ = create_battle_model(
-            device=device, max_history=tensorizer.max_history, vocab_gen=4
-        )
-
         checkpoint_path = participant.checkpoint
         if not isinstance(checkpoint_path, Path):
             raise TypeError("Neural participant checkpoint must be a Path")
+        if participant.fingerprint:
+            current_fingerprint = checkpoint_file_fingerprint(checkpoint_path)
+            if current_fingerprint != participant.fingerprint:
+                raise RuntimeError(
+                    f"Checkpoint changed after result IDs were assigned: "
+                    f"{checkpoint_path}"
+                )
 
-        # Keep optimizer state and other checkpoint payloads off the GPU.
-        checkpoint = torch.load(
-            checkpoint_path, map_location="cpu", weights_only=False
+        model, tensorizer, _ = load_model_checkpoint(
+            checkpoint_path, device, tensorizer=tensorizer
         )
-
-        if not isinstance(checkpoint, dict):
-            raise TypeError(f"Checkpoint {checkpoint_path} must contain a dict")
-
-        if "model" in checkpoint:
-            model_state = checkpoint["model"]
-        else:
-            model_state = checkpoint
-
-        if not isinstance(model_state, dict):
-            raise TypeError(
-                f"Checkpoint {checkpoint_path} has invalid model state"
+        current_schema = BattleTensorizer().schema_version
+        if tensorizer.schema_version != current_schema:
+            raise ValueError(
+                "GPU evaluation currently supports only the shared buffer's "
+                f"schema {current_schema}; {checkpoint_path} uses legacy "
+                f"schema {tensorizer.schema_version}. Use CPU evaluation."
             )
-
-        model.load_state_dict(model_state)
-        model.eval()
         models[participant.index] = model
 
         parameter_count = sum(
@@ -239,6 +262,8 @@ def load_neural_models(
             f"model_index={participant.index} parameters={parameter_count:,}"
         )
 
+    if tensorizer is None:
+        tensorizer = BattleTensorizer(max_history=32, vocab_gen=4)
     return models, tensorizer
 
 
@@ -455,7 +480,7 @@ class MultiModelGpuInferenceBroker:
     def __init__(
         self,
         *,
-        models: dict[int, BattleModel],
+        models: dict[int, BattleModel | TransformerBattleModel],
         device: torch.device,
         request_queue: ProcessQueue,
         response_queues: list[ProcessQueue],

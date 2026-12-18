@@ -34,11 +34,9 @@ rocm = [
     "triton-rocm>=3.6.0",
 ]
 
-[tool.setuptools]
-packages = ["ai_cif"]
-
-[tool.setuptools.package-dir]
-"" = "."
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ai_cif*"]
 
 [tool.uv]
 package = true

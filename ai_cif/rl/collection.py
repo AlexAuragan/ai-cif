@@ -4,6 +4,7 @@ import asyncio
 import random
 import uuid
 from pathlib import Path
+from typing import Any
 
 import torch
 from showdown_sdk.classes.client import Client
@@ -55,7 +56,7 @@ async def connect_pair(
     return clients
 
 
-async def collect_shard_async(job: dict) -> tuple[str, int, int]:
+async def collect_shard_async(job: dict[str, Any]) -> tuple[str, int, int]:
     tensorizer = BattleTensorizer(max_history=MAX_HISTORY, vocab_gen=VOCAB_GEN)
 
     random_share = float(job["random_share"])
@@ -112,7 +113,7 @@ async def collect_shard_async(job: dict) -> tuple[str, int, int]:
         )
 
 
-def collect_shard(job: dict) -> tuple[str, int, int]:
+def collect_shard(job: dict[str, Any]) -> tuple[str, int, int]:
     torch.set_num_threads(THREADS_PER_WORKER)
 
     random.seed(job["seed"])

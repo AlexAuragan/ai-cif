@@ -22,6 +22,7 @@ from statistics import median
 from time import perf_counter
 
 import torch
+import wandb
 from dotenv import load_dotenv
 from showdown_sdk.classes.client import Client
 from showdown_sdk.classes.combat_handler import (
@@ -39,9 +40,8 @@ from showdown_sdk.exceptions import (
 from showdown_sdk.models.sdk.team_generators.team_generator import (
     BaseTeamGenerator,
 )
-
 from tqdm import tqdm
-import wandb
+
 from ai_cif.inference.combat_handler import AsyncNeuralCombatHandler
 from ai_cif.model.config import ModelConfig
 from ai_cif.model.model import BattleModel, TransformerBattleModel
@@ -64,7 +64,12 @@ from ai_cif.vectorization.tensorizer import (
     BattleTensorizer,
     BattleTensors,
 )
-from scripts.utils.battles import outcome_for, run_battle, team_generators
+from scripts.utils.battles import (
+    SeededAsyncTrainingCombatHandler,
+    outcome_for,
+    run_battle,
+    team_generators,
+)
 from scripts.utils.config import (
     MODEL_TYPES,
     PPO_TYPES,
@@ -78,8 +83,23 @@ from scripts.utils.gpu import (
     SharedBattleBuffer,
     WorkerInferenceStats,
 )
-from scripts.utils.model import create_model
-from scripts.utils.multithreading import split_battles, worker_initializer
+from scripts.utils.model import (
+    create_model,
+    save_checkpoint,
+    tensorizer_metadata,
+    validate_resume_identity,
+)
+from scripts.utils.multithreading import (
+    lane_seed,
+    split_battles,
+    worker_initializer,
+    worker_seed,
+)
+from scripts.utils.seeding import (
+    capture_rng_state,
+    restore_rng_state,
+    seed_everything,
+)
 
 type AsyncInferenceFn = Callable[
     [BattleTensors], Awaitable[tuple[torch.Tensor, float]]
@@ -169,7 +189,9 @@ POPULATION_SIZE = 4
 STEPS_PER_ROUND = 10
 
 # Change this one path to your supervised-learning checkpoint.
-SUPERVISED_INITIAL_WEIGHTS = Path("data/models/platinium/platinium_00300_privileged_critic.pt")
+SUPERVISED_INITIAL_WEIGHTS = Path(
+    "data/models/platinium/platinium_00300_privileged_critic.pt"
+)
 POPULATION_INITIAL_WEIGHTS = {
     index: SUPERVISED_INITIAL_WEIGHTS for index in range(1, POPULATION_SIZE + 1)
 }
@@ -189,14 +211,15 @@ SIMPLE_HEURISTICS_GROUP = "simple_heuristics"
 CURRENT_GROUP = "current"
 TRAINING_MODEL_KEY = "training"
 
-# Only multiples of N become eligible historical strategies. The training
-# historical pool stays bounded: baseline + broad coverage over old snapshots.
-HISTORICAL_SNAPSHOT_INTERVAL = 20
+# Training history stays bounded: baseline + broad coverage over actual round
+# snapshots. Evaluation selects from the same valid checkpoint timeline.
 HISTORICAL_POOL_SIZE = 10
 
-# Benchmark/evaluation. Each listed opponent gets this many battles. Current
-# population members are deliberately NOT part of this pool.
-EVAL_BATTLES_PER_OPPONENT = 1000
+# Benchmark/evaluation. Current members are deliberately NOT part of this
+# pool. Eight ages x (own + competitor), plus two fixed baselines, gives at most
+# 18 * 200 = 3,600 completed battles per member (failed-battle retries extra).
+EVAL_BATTLES_PER_OPPONENT = 200
+EVAL_HISTORY_SNAPSHOT_LIMIT = 8
 EVAL_COMPETITOR_HISTORY_PER_SNAPSHOT = 1
 
 # Recovery is intentionally conservative. A member must BOTH regress on the
@@ -213,6 +236,47 @@ LAST_STEP = 10000
 WANDB_RUN_ID_FILENAME = "wandb_run_id.txt"
 POPULATION_STATE_FILENAME = "population_state.json"
 EVAL_RESULTS_DIRNAME = "eval_results"
+POPULATION_CHECKPOINT_SCHEMA = (
+    f"transformer-v2+tensorizer-v{TENSORIZER.schema_version}"
+)
+
+
+@dataclass(frozen=True)
+class PopulationConfig:
+    """CLI-configurable population defaults; schedules remain pure functions."""
+
+    initial_weights: Path = SUPERVISED_INITIAL_WEIGHTS
+    eval_battles_per_opponent: int = EVAL_BATTLES_PER_OPPONENT
+    eval_history_snapshot_limit: int = EVAL_HISTORY_SNAPSHOT_LIMIT
+    eval_competitor_history_per_snapshot: int = (
+        EVAL_COMPETITOR_HISTORY_PER_SNAPSHOT
+    )
+
+
+DEFAULT_POPULATION_CONFIG = PopulationConfig()
+
+
+def population_config_from_args(args: argparse.Namespace) -> PopulationConfig:
+    """Resolve optional CLI overrides without mutating module-level defaults."""
+    initial_weights = getattr(args, "initial_weights", None)
+    battles = getattr(args, "eval_battles_per_opponent", None)
+    history_limit = getattr(args, "eval_history_snapshot_limit", None)
+
+    return PopulationConfig(
+        initial_weights=(
+            SUPERVISED_INITIAL_WEIGHTS
+            if initial_weights is None
+            else initial_weights
+        ),
+        eval_battles_per_opponent=(
+            EVAL_BATTLES_PER_OPPONENT if battles is None else battles
+        ),
+        eval_history_snapshot_limit=(
+            EVAL_HISTORY_SNAPSHOT_LIMIT
+            if history_limit is None
+            else history_limit
+        ),
+    )
 
 
 def historical_model_key(member_index: int, iteration: int) -> str:
@@ -220,49 +284,40 @@ def historical_model_key(member_index: int, iteration: int) -> str:
 
 
 def historical_snapshot_iterations(current_iteration: int) -> list[int]:
-    return list(
-        range(
-            HISTORICAL_SNAPSHOT_INTERVAL,
-            current_iteration,
-            HISTORICAL_SNAPSHOT_INTERVAL,
-        )
-    )
-
-def evaluation_snapshot_iterations(current_iteration: int) -> list[int]:
-    """Sparse old history, dense coverage over the most recent 50 steps."""
-
+    """Completed round snapshots available at a round/evaluation boundary."""
     if current_iteration <= INITIAL_STEP:
         return []
 
-    recent_start = max(
-        INITIAL_STEP,
-        current_iteration - 50,
+    latest_completed = (
+        INITIAL_STEP
+        + ((current_iteration - INITIAL_STEP) // STEPS_PER_ROUND)
+        * STEPS_PER_ROUND
     )
-
-    older = list(
+    return list(
         range(
-            100,
-            recent_start,
-            100,
+            INITIAL_STEP + STEPS_PER_ROUND,
+            latest_completed + STEPS_PER_ROUND,
+            STEPS_PER_ROUND,
         )
     )
 
-    recent_first = (
-        ((recent_start + 9) // 10) * 10
-    )
 
-    recent = list(
-        range(
-            recent_first,
-            current_iteration,
-            10,
-        )
-    )
+def evaluation_snapshot_iterations(
+    current_iteration: int, *, limit: int = EVAL_HISTORY_SNAPSHOT_LIMIT
+) -> list[int]:
+    """Return distinct recent completed snapshots, bounded by ``limit``."""
+    if limit < 0:
+        raise ValueError("Evaluation history limit must be non-negative")
+    if limit == 0:
+        return []
+    return historical_snapshot_iterations(current_iteration)[-limit:]
 
-    return list(dict.fromkeys((*older, *recent)))
 
 def make_historical_pool(
-    *, current_iteration: int, team_seed: int
+    *,
+    current_iteration: int,
+    team_seed: int,
+    active_member_index: int | None = None,
 ) -> list[tuple[int, int]]:
     # All members share the same supervised checkpoint at iteration 0, so one
     # reference is enough; loading ten identical copies only wastes GPU memory.
@@ -274,18 +329,27 @@ def make_historical_pool(
 
     rng = random.Random(team_seed + current_iteration * 1_000_003)
 
-    # First take one model from as many snapshot generations as possible. This
-    # avoids accidentally sampling a pool made entirely of near-identical ages.
+    # Guarantee genuine own-history self-play. The single shared baseline is a
+    # fixed opponent, not a substitute for the active member's old checkpoint.
+    if active_member_index is not None:
+        if not 1 <= active_member_index <= POPULATION_SIZE:
+            raise ValueError("active_member_index is outside the population")
+        pool.append((active_member_index, snapshots[-1]))
+
+    # First take one model from as many other snapshot generations as possible.
+    # This avoids accidentally sampling a pool made entirely of similar ages.
     snapshot_order = list(snapshots)
     rng.shuffle(snapshot_order)
 
     for iteration in snapshot_order:
+        if active_member_index is not None and iteration == snapshots[-1]:
+            continue
+        if len(pool) >= HISTORICAL_POOL_SIZE:
+            return pool
+
         members = list(range(1, POPULATION_SIZE + 1))
         rng.shuffle(members)
         pool.append((members[0], iteration))
-
-        if len(pool) >= HISTORICAL_POOL_SIZE:
-            return pool
 
     # If the run is still young, fill remaining slots with other members from
     # the snapshot generations that do exist.
@@ -300,6 +364,34 @@ def make_historical_pool(
     return pool
 
 
+def _validate_model_checkpoint_schema(
+    path: Path, checkpoint: dict, tensorizer: BattleTensorizer
+) -> None:
+    architecture = checkpoint.get("architecture")
+    metadata = checkpoint.get("tensorizer")
+    expected_metadata = tensorizer_metadata(tensorizer)
+    if architecture != "transformer_v2" or metadata != expected_metadata:
+        raise RuntimeError(
+            f"Checkpoint {path} has architecture/tensorizer "
+            f"{architecture!r}/{metadata!r}, expected "
+            f"'transformer_v2'/{expected_metadata!r}. Checkpoints with other "
+            "model or tensor schemas cannot be compared in this population."
+        )
+
+
+def _validate_population_checkpoint_schema(
+    path: Path, checkpoint: dict, tensorizer: BattleTensorizer = TENSORIZER
+) -> None:
+    _validate_model_checkpoint_schema(path, checkpoint, tensorizer)
+    schema = checkpoint.get("population_schema")
+    if schema != POPULATION_CHECKPOINT_SCHEMA:
+        raise RuntimeError(
+            f"Checkpoint {path} has population schema {schema!r}, expected "
+            f"{POPULATION_CHECKPOINT_SCHEMA!r}. Start a new population instead "
+            "of mixing incompatible training histories."
+        )
+
+
 def load_historical_opponents(
     *,
     device: torch.device,
@@ -307,30 +399,45 @@ def load_historical_opponents(
     running_config: RunningConfig,
     population_prefix: str,
     historical_pool: list[tuple[int, int]],
+    initial_weights: Path = SUPERVISED_INITIAL_WEIGHTS,
+    tensorizer: BattleTensorizer = TENSORIZER,
 ) -> dict[str, BattleModel | TransformerBattleModel]:
-    models: dict[str, BattleModel | TransformerBattleModel] = {}
+    weights_by_ref: dict[tuple[int, int], Path] = {}
 
-    for member_index, iteration in historical_pool:
+    # Resolve and validate every path before loading any models or scheduling
+    # battles. Missing/stale snapshots therefore fail at setup, not mid-rollout.
+    for ref in historical_pool:
+        member_index, iteration = ref
         weights = member_weights_at_iteration(
             running_config=running_config,
             population_prefix=population_prefix,
             member_index=member_index,
             iteration=iteration,
+            initial_weights=initial_weights,
         )
+        if iteration != INITIAL_STEP:
+            checkpoint = torch.load(
+                weights, map_location="cpu", weights_only=False
+            )
+            if not isinstance(checkpoint, dict):
+                raise TypeError(f"Checkpoint {weights} must contain a dict")
+            _validate_population_checkpoint_schema(
+                weights, checkpoint, tensorizer
+            )
+        weights_by_ref[ref] = weights
 
+    models: dict[str, BattleModel | TransformerBattleModel] = {}
+    for member_index, iteration in historical_pool:
+        weights = weights_by_ref[(member_index, iteration)]
+        # The shared V2 loader owns architecture construction and validation.
         model = create_model(device, model_config, "transfomer", weights)
         model.eval()
         model.requires_grad_(False)
 
-        key = historical_model_key(member_index, iteration)
-
-        models[key] = model
-
+        models[historical_model_key(member_index, iteration)] = model
         print(
-            f"Historical opponent: "
-            f"model={member_index:02d} "
-            f"iteration={iteration} "
-            f"weights={weights}"
+            f"Historical opponent: model={member_index:02d} "
+            f"iteration={iteration} weights={weights}"
         )
 
     return models
@@ -344,7 +451,13 @@ class OpponentChoice:
 
 
 def evaluation_history_choices(
-    *, active_member_index: int, population_step: int, team_seed: int
+    *,
+    active_member_index: int,
+    population_step: int,
+    team_seed: int,
+    battles_per_opponent: int = EVAL_BATTLES_PER_OPPONENT,
+    history_snapshot_limit: int = EVAL_HISTORY_SNAPSHOT_LIMIT,
+    competitors_per_snapshot: int = EVAL_COMPETITOR_HISTORY_PER_SNAPSHOT,
 ) -> tuple[list[OpponentChoice], list[tuple[int, int]]]:
     choices: list[OpponentChoice] = []
     model_refs: list[tuple[int, int]] = []
@@ -358,10 +471,12 @@ def evaluation_history_choices(
             model_key=historical_model_key(*baseline_ref),
             model_name=BASELINE_GROUP,
         )
-        for _ in range(EVAL_BATTLES_PER_OPPONENT)
+        for _ in range(battles_per_opponent)
     )
 
-    for iteration in evaluation_snapshot_iterations(population_step):
+    for iteration in evaluation_snapshot_iterations(
+        population_step, limit=history_snapshot_limit
+    ):
         own_ref = (active_member_index, iteration)
         model_refs.append(own_ref)
         choices.extend(
@@ -373,7 +488,7 @@ def evaluation_history_choices(
                     f"iteration_{iteration:05d}"
                 ),
             )
-            for _ in range(EVAL_BATTLES_PER_OPPONENT)
+            for _ in range(battles_per_opponent)
         )
 
         competitors = [
@@ -386,9 +501,7 @@ def evaluation_history_choices(
         )
         rng.shuffle(competitors)
 
-        for competitor_index in competitors[
-            :EVAL_COMPETITOR_HISTORY_PER_SNAPSHOT
-        ]:
+        for competitor_index in competitors[:competitors_per_snapshot]:
             competitor_ref = (competitor_index, iteration)
             model_refs.append(competitor_ref)
             choices.extend(
@@ -400,7 +513,7 @@ def evaluation_history_choices(
                         f"iteration_{iteration:05d}"
                     ),
                 )
-                for _ in range(EVAL_BATTLES_PER_OPPONENT)
+                for _ in range(battles_per_opponent)
             )
 
     # Preserve order while removing duplicate model loads.
@@ -414,11 +527,17 @@ def make_evaluation_opponent_schedule(
     population_step: int,
     phase_id: int,
     team_seed: int,
+    battles_per_opponent: int = EVAL_BATTLES_PER_OPPONENT,
+    history_snapshot_limit: int = EVAL_HISTORY_SNAPSHOT_LIMIT,
+    competitors_per_snapshot: int = EVAL_COMPETITOR_HISTORY_PER_SNAPSHOT,
 ) -> tuple[list[OpponentChoice], list[tuple[int, int]]]:
     history_choices, history_refs = evaluation_history_choices(
         active_member_index=active_member_index,
         population_step=population_step,
         team_seed=team_seed,
+        battles_per_opponent=battles_per_opponent,
+        history_snapshot_limit=history_snapshot_limit,
+        competitors_per_snapshot=competitors_per_snapshot,
     )
 
     choices = [
@@ -427,12 +546,12 @@ def make_evaluation_opponent_schedule(
             model_key=None,
             model_name=SIMPLE_HEURISTICS_GROUP,
         )
-        for _ in range(EVAL_BATTLES_PER_OPPONENT)
+        for _ in range(battles_per_opponent)
     ]
     choices.extend(history_choices)
 
     # Use the same shuffle seed for every member at a given evaluation step so
-    # SimpleHeuristics/baseline see the same team-seed positions across models.
+    # the two fixed external benchmarks see identical schedule positions.
     rng = random.Random(team_seed + phase_id * 1_000_003)
     rng.shuffle(choices)
     return choices, history_refs
@@ -465,8 +584,9 @@ def population_gpu_worker_initializer(
     request_queue: ProcessQueue,
     response_queues: list[ProcessQueue],
     shared_buffer: SharedBattleBuffer,
+    base_seed: int | None = None,
 ) -> None:
-    worker_initializer(torch_threads)
+    worker_initializer(torch_threads, base_seed)
 
     global _REQUEST_QUEUE
     global _RESPONSE_QUEUES
@@ -883,31 +1003,29 @@ def population_model_key(member_index: int) -> str:
     return f"current/model_{member_index:02d}"
 
 
-def validate_population_config() -> None:
+def validate_population_config(
+    config: PopulationConfig = DEFAULT_POPULATION_CONFIG,
+    tensorizer: BattleTensorizer = TENSORIZER,
+) -> None:
     if POPULATION_SIZE < 2:
         raise ValueError("POPULATION_SIZE must be at least 2")
 
     if STEPS_PER_ROUND <= 0:
         raise ValueError("STEPS_PER_ROUND must be positive")
 
-    if HISTORICAL_SNAPSHOT_INTERVAL <= 0:
-        raise ValueError("HISTORICAL_SNAPSHOT_INTERVAL must be positive")
-
     if HISTORICAL_POOL_SIZE <= 0:
         raise ValueError("HISTORICAL_POOL_SIZE must be positive")
 
-    if EVAL_BATTLES_PER_OPPONENT <= 0:
-        raise ValueError("EVAL_BATTLES_PER_OPPONENT must be positive")
+    if config.eval_battles_per_opponent <= 0:
+        raise ValueError("eval_battles_per_opponent must be positive")
 
-    if EVAL_COMPETITOR_HISTORY_PER_SNAPSHOT < 0:
-        raise ValueError(
-            "EVAL_COMPETITOR_HISTORY_PER_SNAPSHOT must be non-negative"
-        )
+    if config.eval_history_snapshot_limit < 0:
+        raise ValueError("eval_history_snapshot_limit must be non-negative")
 
-    if EVAL_COMPETITOR_HISTORY_PER_SNAPSHOT >= POPULATION_SIZE:
+    if not 0 <= config.eval_competitor_history_per_snapshot <= 1:
         raise ValueError(
-            "EVAL_COMPETITOR_HISTORY_PER_SNAPSHOT must be smaller than "
-            "POPULATION_SIZE"
+            "eval_competitor_history_per_snapshot must be 0 or 1 so the "
+            "evaluation model and battle counts stay bounded"
         )
 
     if LAST_STEP < INITIAL_STEP:
@@ -945,10 +1063,21 @@ def validate_population_config() -> None:
             + ", ".join(sorted(unknown_groups))
         )
 
-    if not SUPERVISED_INITIAL_WEIGHTS.is_file():
+    if not config.initial_weights.is_file():
         raise FileNotFoundError(
-            f"Missing supervised initial weights: {SUPERVISED_INITIAL_WEIGHTS}"
+            f"Missing supervised initial weights: {config.initial_weights}"
         )
+
+    initial_checkpoint = torch.load(
+        config.initial_weights, map_location="cpu", weights_only=False
+    )
+    if not isinstance(initial_checkpoint, dict):
+        raise TypeError(
+            f"Checkpoint {config.initial_weights} must contain a dict"
+        )
+    _validate_model_checkpoint_schema(
+        config.initial_weights, initial_checkpoint, tensorizer
+    )
 
 
 def _weighted_group_counts(battles: int) -> dict[str, int]:
@@ -1312,12 +1441,16 @@ async def _rollout_lane(
         stats=inference_stats,
     )
 
-    handler = AsyncTrainingCombatHandler(tensorizer=tensorizer, infer=infer)
+    handler = SeededAsyncTrainingCombatHandler(
+        tensorizer=tensorizer,
+        infer=infer,
+        seed=lane_seed(
+            run_seed=team_seed, phase_id=phase_id, slot_index=slot_index
+        ),
+    )
 
     neural_client = Client(url, combat_handler=handler, request_state=True)
-    opponent_client = Client(
-        url, combat_handler=None, request_state=False
-    )
+    opponent_client = Client(url, combat_handler=None, request_state=False)
 
     neural_client.log_manager.disable()
     opponent_client.log_manager.disable()
@@ -1374,6 +1507,11 @@ async def _rollout_worker_async(
     opponent_choices: list[OpponentChoice],
     active_slot_count: int,
 ) -> str:
+    seed_everything(
+        worker_seed(
+            run_seed=team_seed, phase_id=phase_id, worker_index=worker_index
+        )
+    )
     lane_counts = split_battles(len(opponent_choices), battle_lanes)
 
     pending: PendingInference = {}
@@ -1547,20 +1685,14 @@ async def _evaluation_lane(
             return_exceptions=True,
         )
 
+
 def _evaluation_matchup_blocks(
     opponent_choices: list[OpponentChoice],
 ) -> list[list[OpponentChoice]]:
-    blocks: dict[
-        tuple[str, str | None, str],
-        list[OpponentChoice],
-    ] = {}
+    blocks: dict[tuple[str, str | None, str], list[OpponentChoice]] = {}
 
     for choice in opponent_choices:
-        key = (
-            choice.group,
-            choice.model_key,
-            choice.model_name,
-        )
+        key = (choice.group, choice.model_key, choice.model_name)
 
         if key not in blocks:
             blocks[key] = []
@@ -1568,6 +1700,7 @@ def _evaluation_matchup_blocks(
         blocks[key].append(choice)
 
     return list(blocks.values())
+
 
 async def _evaluation_worker_async(
     *,
@@ -1587,24 +1720,25 @@ async def _evaluation_worker_async(
     dict[str, tuple[int, int, int]],
     dict[str, tuple[int, int, int]],
 ]:
+    seed_everything(
+        worker_seed(
+            run_seed=team_seed, phase_id=phase_id, worker_index=worker_index
+        )
+    )
     pending: PendingInference = {}
 
     pump_task = asyncio.create_task(
         response_pump(worker_index=worker_index, pending=pending)
     )
 
-    lane_choices: list[list[OpponentChoice]] = [
-        [] for _ in range(battle_lanes)
-    ]
+    lane_choices: list[list[OpponentChoice]] = [[] for _ in range(battle_lanes)]
 
     for block in _evaluation_matchup_blocks(opponent_choices):
         lane_counts = split_battles(len(block), battle_lanes)
         offset = 0
 
         for lane_index, count in enumerate(lane_counts):
-            lane_choices[lane_index].extend(
-                block[offset : offset + count]
-            )
+            lane_choices[lane_index].extend(block[offset : offset + count])
             offset += count
 
     try:
@@ -1836,9 +1970,7 @@ async def evaluate_multiprocess(
             )
             offset += count
 
-    for worker_index, worker_choices in enumerate(
-        worker_choices_by_index
-    ):
+    for worker_index, worker_choices in enumerate(worker_choices_by_index):
         if not worker_choices:
             continue
 
@@ -1917,13 +2049,25 @@ def member_weights_at_iteration(
     population_prefix: str,
     member_index: int,
     iteration: int,
+    initial_weights: Path = SUPERVISED_INITIAL_WEIGHTS,
 ) -> Path:
     if iteration == INITIAL_STEP:
-        if not SUPERVISED_INITIAL_WEIGHTS.is_file():
+        if not initial_weights.is_file():
             raise FileNotFoundError(
-                f"Missing supervised initial weights: {SUPERVISED_INITIAL_WEIGHTS}"
+                f"Missing supervised initial weights: {initial_weights}"
             )
-        return SUPERVISED_INITIAL_WEIGHTS
+        return initial_weights
+
+    if iteration < INITIAL_STEP + STEPS_PER_ROUND:
+        raise ValueError(
+            f"Population snapshots start at {INITIAL_STEP + STEPS_PER_ROUND}, "
+            f"not {iteration}"
+        )
+    if (iteration - INITIAL_STEP) % STEPS_PER_ROUND != 0:
+        raise ValueError(
+            f"Population snapshot {iteration} is not on the "
+            f"{STEPS_PER_ROUND}-step round timeline"
+        )
 
     checkpoint = (
         member_checkpoint_dir(
@@ -1968,30 +2112,42 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
     os.replace(temporary, path)
 
 
-def _atomic_torch_save(path: Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    torch.save(payload, temporary)
-    os.replace(temporary, path)
-
-
 def save_member_checkpoint(
     *,
     path: Path,
     model: BattleModel | TransformerBattleModel,
     optimizer: torch.optim.Optimizer,
     progress: MemberProgress,
+    tensorizer: BattleTensorizer,
 ) -> None:
-    _atomic_torch_save(
-        path,
-        {
-            "iteration": progress.iteration,
-            "ppo_updates_total": progress.ppo_updates_total,
-            "recovery_updates_total": progress.recovery_updates_total,
-            "model": model.state_dict(),
-            "optimizer": optimizer.state_dict(),
-        },
-    )
+    schema = f"transformer-v{model.config.transformer_version}+tensorizer-v{tensorizer.schema_version}"
+    if (
+        model.architecture != "transformer_v2"
+        or schema != POPULATION_CHECKPOINT_SCHEMA
+    ):
+        raise ValueError(
+            f"Refusing to save incompatible population checkpoint {path}: "
+            f"{model.architecture}/{schema}"
+        )
+
+    rng_state = capture_rng_state()
+    try:
+        save_checkpoint(
+            path=path,
+            model=model,
+            optimizer=optimizer,
+            iteration=progress.iteration,
+            tensorizer=tensorizer,
+            extra_payload={
+                "ppo_updates_total": progress.ppo_updates_total,
+                "recovery_updates_total": progress.recovery_updates_total,
+                "population_schema": POPULATION_CHECKPOINT_SCHEMA,
+                "rng_state": rng_state,
+            },
+        )
+    finally:
+        # Checkpoint validation/serialization must not advance training RNGs.
+        restore_rng_state(rng_state)
 
 
 def read_member_progress_from_checkpoint(path: Path) -> MemberProgress:
@@ -2060,6 +2216,9 @@ def load_active_member(
     ppo_config: PPOConfig,
     checkpoint_dir: Path,
     member_index: int,
+    initial_weights: Path = SUPERVISED_INITIAL_WEIGHTS,
+    run_seed: int | None = None,
+    tensorizer: BattleTensorizer = TENSORIZER,
 ) -> tuple[
     BattleModel | TransformerBattleModel, torch.optim.Optimizer, MemberProgress
 ]:
@@ -2070,6 +2229,7 @@ def load_active_member(
 
         if not isinstance(checkpoint, dict):
             raise TypeError(f"Checkpoint {latest} must contain a dict")
+        _validate_population_checkpoint_schema(latest, checkpoint, tensorizer)
 
         model_state = checkpoint.get("model")
         if not isinstance(model_state, dict):
@@ -2082,6 +2242,7 @@ def load_active_member(
         progress = read_member_progress_from_checkpoint(latest)
 
         model = create_model(device, model_config, "transfomer")
+        validate_resume_identity(model, model_state, checkpoint, latest)
         model.load_state_dict(model_state)
         model.eval()
 
@@ -2093,6 +2254,23 @@ def load_active_member(
         for param_group in optimizer.param_groups:
             param_group["lr"] = ppo_config.learning_rate
 
+        rng_state = checkpoint.get("rng_state")
+        if rng_state is not None:
+            # Restore only after model and optimizer initialization/loading.
+            restore_rng_state(rng_state)
+        elif run_seed is not None:
+            print(
+                f"Warning: {latest} has no RNG state; exact continuation is "
+                "unavailable, using the deterministic member fallback seed"
+            )
+            seed_everything(
+                worker_seed(
+                    run_seed=run_seed,
+                    phase_id=progress.iteration,
+                    worker_index=member_index - 1,
+                )
+            )
+
         print(
             f"Resumed model {member_index:02d} from {latest} at "
             f"population_step={progress.iteration} "
@@ -2101,9 +2279,7 @@ def load_active_member(
         )
         return model, optimizer, progress
 
-    model = create_model(
-        device, model_config, "transfomer", SUPERVISED_INITIAL_WEIGHTS
-    )
+    model = create_model(device, model_config, "transfomer", initial_weights)
     model.eval()
     optimizer = torch.optim.Adam(
         model.parameters(), lr=ppo_config.learning_rate
@@ -2111,10 +2287,18 @@ def load_active_member(
     progress = MemberProgress(
         iteration=INITIAL_STEP, ppo_updates_total=0, recovery_updates_total=0
     )
+    if run_seed is not None:
+        seed_everything(
+            worker_seed(
+                run_seed=run_seed,
+                phase_id=INITIAL_STEP,
+                worker_index=member_index - 1,
+            )
+        )
 
     print(
         f"Starting model {member_index:02d} from shared supervised weights "
-        f"{SUPERVISED_INITIAL_WEIGHTS} at population step {INITIAL_STEP}"
+        f"{initial_weights} at population step {INITIAL_STEP}"
     )
     return model, optimizer, progress
 
@@ -2127,6 +2311,8 @@ def load_frozen_opponents(
     population_prefix: str,
     active_member_index: int,
     opponent_iteration: int,
+    initial_weights: Path = SUPERVISED_INITIAL_WEIGHTS,
+    tensorizer: BattleTensorizer = TENSORIZER,
 ) -> dict[str, BattleModel | TransformerBattleModel]:
     models: dict[str, BattleModel | TransformerBattleModel] = {}
 
@@ -2136,7 +2322,7 @@ def load_frozen_opponents(
     shared_initial_model: BattleModel | TransformerBattleModel | None = None
     if opponent_iteration == INITIAL_STEP:
         shared_initial_model = create_model(
-            device, model_config, "transfomer", SUPERVISED_INITIAL_WEIGHTS
+            device, model_config, "transfomer", initial_weights
         )
         shared_initial_model.eval()
         shared_initial_model.requires_grad_(False)
@@ -2150,10 +2336,19 @@ def load_frozen_opponents(
             population_prefix=population_prefix,
             member_index=member_index,
             iteration=opponent_iteration,
+            initial_weights=initial_weights,
         )
         if shared_initial_model is not None:
             model = shared_initial_model
         else:
+            checkpoint = torch.load(
+                weights, map_location="cpu", weights_only=False
+            )
+            if not isinstance(checkpoint, dict):
+                raise TypeError(f"Checkpoint {weights} must contain a dict")
+            _validate_population_checkpoint_schema(
+                weights, checkpoint, tensorizer
+            )
             model = create_model(device, model_config, "transfomer", weights)
             model.eval()
             model.requires_grad_(False)
@@ -2288,7 +2483,10 @@ def infer_population_state(
                 eval_member=1,
             )
 
-    round_start = (minimum // STEPS_PER_ROUND) * STEPS_PER_ROUND
+    round_start = (
+        INITIAL_STEP
+        + ((minimum - INITIAL_STEP) // STEPS_PER_ROUND) * STEPS_PER_ROUND
+    )
     target = min(round_start + STEPS_PER_ROUND, LAST_STEP)
 
     for member_index, progress in enumerate(progresses, start=1):
@@ -2396,7 +2594,9 @@ def init_wandb_run(
     population_prefix: str,
     progress: MemberProgress,
     parameter_count: int,
+    population_config: PopulationConfig | None = None,
 ):
+    population_config = population_config or population_config_from_args(args)
     if args.no_wandb:
         return None
 
@@ -2435,17 +2635,22 @@ def init_wandb_run(
                 "initial_step": INITIAL_STEP,
                 "last_step": LAST_STEP,
                 "steps_per_round": STEPS_PER_ROUND,
-                "historical_snapshot_interval": HISTORICAL_SNAPSHOT_INTERVAL,
                 "historical_pool_size": HISTORICAL_POOL_SIZE,
                 "training_opponent_weights": TRAIN_OPPONENT_WEIGHTS,
-                "eval_battles_per_opponent": EVAL_BATTLES_PER_OPPONENT,
-                "eval_competitor_history_per_snapshot": (
-                    EVAL_COMPETITOR_HISTORY_PER_SNAPSHOT
+                "eval_battles_per_opponent": (
+                    population_config.eval_battles_per_opponent
                 ),
+                "eval_history_snapshot_limit": (
+                    population_config.eval_history_snapshot_limit
+                ),
+                "eval_competitor_history_per_snapshot": (
+                    population_config.eval_competitor_history_per_snapshot
+                ),
+                "population_checkpoint_schema": POPULATION_CHECKPOINT_SCHEMA,
                 "benchmark_drop_tolerance": BENCHMARK_DROP_TOLERANCE,
                 "recovery_updates_per_block": RECOVERY_UPDATES_PER_BLOCK,
                 "max_recovery_blocks": MAX_RECOVERY_BLOCKS,
-                "initial_weights": str(SUPERVISED_INITIAL_WEIGHTS),
+                "initial_weights": str(population_config.initial_weights),
                 "parameter_count": parameter_count,
                 "resumed_from_population_step": progress.iteration,
                 "resumed_from_ppo_updates": progress.ppo_updates_total,
@@ -2648,7 +2853,9 @@ async def train_member_block(
     model_config: ModelConfig,
     tensorizer: BattleTensorizer,
     population_prefix: str,
+    population_config: PopulationConfig | None = None,
 ) -> None:
+    population_config = population_config or DEFAULT_POPULATION_CONFIG
     step_start = perf_counter()
     os.environ["SHOWDOWN_USE_REQUEST_STATE"] = "1"
     device = torch.device("cuda")
@@ -2663,7 +2870,11 @@ async def train_member_block(
         ppo_config=ppo_config,
         checkpoint_dir=checkpoint_dir,
         member_index=member_index,
+        initial_weights=population_config.initial_weights,
+        run_seed=training_config.team_seed,
+        tensorizer=tensorizer,
     )
+    training_rng_state = capture_rng_state()
 
     if not round_start <= progress.iteration <= target_step:
         raise RuntimeError(
@@ -2673,7 +2884,9 @@ async def train_member_block(
         )
 
     historical_pool = make_historical_pool(
-        current_iteration=round_start, team_seed=training_config.team_seed
+        current_iteration=round_start,
+        team_seed=training_config.team_seed,
+        active_member_index=member_index,
     )
     opponent_models = load_frozen_opponents(
         device=device,
@@ -2682,6 +2895,8 @@ async def train_member_block(
         population_prefix=population_prefix,
         active_member_index=member_index,
         opponent_iteration=round_start,
+        initial_weights=population_config.initial_weights,
+        tensorizer=tensorizer,
     )
     historical_models = load_historical_opponents(
         device=device,
@@ -2689,6 +2904,8 @@ async def train_member_block(
         running_config=running_config,
         population_prefix=population_prefix,
         historical_pool=historical_pool,
+        initial_weights=population_config.initial_weights,
+        tensorizer=tensorizer,
     )
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
     wandb_run = init_wandb_run(
@@ -2745,8 +2962,13 @@ async def train_member_block(
                 request_queue,
                 response_queues,
                 shared_buffer,
+                training_config.team_seed,
             ),
         )
+
+        # Frozen model construction reseeds Torch; put the resumed training
+        # stream back immediately before rollout/PPO work begins.
+        restore_rng_state(training_rng_state)
 
         with tempfile.TemporaryDirectory(
             prefix=f"ai-cif-population-{member_index:02d}-"
@@ -2813,6 +3035,7 @@ async def train_member_block(
                     model=model,
                     optimizer=optimizer,
                     progress=progress,
+                    tensorizer=tensorizer,
                 )
                 step_seconds = perf_counter() - step_start
                 overhead_seconds = step_seconds - rollout_seconds - ppo_seconds
@@ -2854,6 +3077,7 @@ async def train_member_block(
                 model=model,
                 optimizer=optimizer,
                 progress=progress,
+                tensorizer=tensorizer,
             )
 
     except BaseException:
@@ -2888,7 +3112,9 @@ async def train_member_recovery_updates(
     model_config: ModelConfig,
     tensorizer: BattleTensorizer,
     population_prefix: str,
+    population_config: PopulationConfig | None = None,
 ) -> None:
+    population_config = population_config or DEFAULT_POPULATION_CONFIG
     os.environ["SHOWDOWN_USE_REQUEST_STATE"] = "1"
     device = torch.device("cuda")
     checkpoint_dir = member_checkpoint_dir(
@@ -2902,7 +3128,11 @@ async def train_member_recovery_updates(
         ppo_config=ppo_config,
         checkpoint_dir=checkpoint_dir,
         member_index=member_index,
+        initial_weights=population_config.initial_weights,
+        run_seed=training_config.team_seed,
+        tensorizer=tensorizer,
     )
+    training_rng_state = capture_rng_state()
 
     if progress.iteration != population_step:
         raise RuntimeError(
@@ -2914,7 +3144,9 @@ async def train_member_recovery_updates(
         return
 
     historical_pool = make_historical_pool(
-        current_iteration=round_start, team_seed=training_config.team_seed
+        current_iteration=round_start,
+        team_seed=training_config.team_seed,
+        active_member_index=member_index,
     )
     opponent_models = load_frozen_opponents(
         device=device,
@@ -2923,6 +3155,8 @@ async def train_member_recovery_updates(
         population_prefix=population_prefix,
         active_member_index=member_index,
         opponent_iteration=round_start,
+        initial_weights=population_config.initial_weights,
+        tensorizer=tensorizer,
     )
     historical_models = load_historical_opponents(
         device=device,
@@ -2930,6 +3164,8 @@ async def train_member_recovery_updates(
         running_config=running_config,
         population_prefix=population_prefix,
         historical_pool=historical_pool,
+        initial_weights=population_config.initial_weights,
+        tensorizer=tensorizer,
     )
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
     wandb_run = init_wandb_run(
@@ -2986,8 +3222,11 @@ async def train_member_recovery_updates(
                 request_queue,
                 response_queues,
                 shared_buffer,
+                training_config.team_seed,
             ),
         )
+
+        restore_rng_state(training_rng_state)
 
         with tempfile.TemporaryDirectory(
             prefix=f"ai-cif-recovery-{member_index:02d}-"
@@ -3051,6 +3290,7 @@ async def train_member_recovery_updates(
                     model=model,
                     optimizer=optimizer,
                     progress=progress,
+                    tensorizer=tensorizer,
                 )
 
                 step_seconds = perf_counter() - step_start
@@ -3085,6 +3325,7 @@ async def train_member_recovery_updates(
                 model=model,
                 optimizer=optimizer,
                 progress=progress,
+                tensorizer=tensorizer,
             )
 
     except BaseException:
@@ -3140,7 +3381,9 @@ async def evaluate_member_at_step(
     tensorizer: BattleTensorizer,
     population_prefix: str,
     log_prefix: str,
+    population_config: PopulationConfig | None = None,
 ) -> dict:
+    population_config = population_config or DEFAULT_POPULATION_CONFIG
     os.environ["SHOWDOWN_USE_REQUEST_STATE"] = "0"
     device = torch.device("cuda")
     checkpoint_dir = member_checkpoint_dir(
@@ -3154,6 +3397,9 @@ async def evaluate_member_at_step(
         ppo_config=ppo_config,
         checkpoint_dir=checkpoint_dir,
         member_index=member_index,
+        initial_weights=population_config.initial_weights,
+        run_seed=training_config.team_seed,
+        tensorizer=tensorizer,
     )
     if progress.iteration != population_step:
         raise RuntimeError(
@@ -3169,6 +3415,11 @@ async def evaluate_member_at_step(
         population_step=population_step,
         phase_id=phase_id,
         team_seed=training_config.team_seed,
+        battles_per_opponent=population_config.eval_battles_per_opponent,
+        history_snapshot_limit=population_config.eval_history_snapshot_limit,
+        competitors_per_snapshot=(
+            population_config.eval_competitor_history_per_snapshot
+        ),
     )
     historical_models = load_historical_opponents(
         device=device,
@@ -3176,6 +3427,8 @@ async def evaluate_member_at_step(
         running_config=running_config,
         population_prefix=population_prefix,
         historical_pool=historical_refs,
+        initial_weights=population_config.initial_weights,
+        tensorizer=tensorizer,
     )
 
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
@@ -3193,7 +3446,9 @@ async def evaluate_member_at_step(
     )
 
     context = multiprocessing.get_context("spawn")
-    active_slot_count = running_config.workers * running_config.eval_battle_lanes
+    active_slot_count = (
+        running_config.workers * running_config.eval_battle_lanes
+    )
     slot_count = active_slot_count * 2
     request_queue = context.Queue(
         maxsize=max(slot_count * 2, running_config.gpu_batch_size * 4)
@@ -3229,6 +3484,7 @@ async def evaluate_member_at_step(
                 request_queue,
                 response_queues,
                 shared_buffer,
+                training_config.team_seed,
             ),
         )
         inference_broker.reset_stats()
@@ -3342,8 +3598,12 @@ def benchmark_comparison(current: dict, previous: dict | None) -> dict:
             "drop": None,
         }
 
-    common_names = set(current["by_model"]) & set(previous["by_model"])
-    if not common_names:
+    # Rolling history is informative but not a fixed benchmark. Recovery only
+    # compares opponents present at every evaluation with identical semantics.
+    fixed_benchmark_names = {BASELINE_GROUP, SIMPLE_HEURISTICS_GROUP}
+    if not fixed_benchmark_names.issubset(current["by_model"]) or not (
+        fixed_benchmark_names.issubset(previous["by_model"])
+    ):
         return {
             "has_previous": False,
             "common_opponents": 0,
@@ -3351,6 +3611,7 @@ def benchmark_comparison(current: dict, previous: dict | None) -> dict:
             "previous_common_win_rate": None,
             "drop": None,
         }
+    common_names = fixed_benchmark_names
 
     current_counts = _aggregate_named_models(current, common_names)
     previous_counts = _aggregate_named_models(previous, common_names)
@@ -3441,8 +3702,10 @@ async def run_population(
     running_config: RunningConfig,
     model_config: ModelConfig,
     tensorizer: BattleTensorizer,
+    population_config: PopulationConfig | None = None,
 ) -> None:
-    validate_population_config()
+    population_config = population_config or DEFAULT_POPULATION_CONFIG
+    validate_population_config(population_config, tensorizer)
 
     if not torch.cuda.is_available():
         raise RuntimeError(
@@ -3479,6 +3742,7 @@ async def run_population(
                     model_config=model_config,
                     tensorizer=tensorizer,
                     population_prefix=population_prefix,
+                    population_config=population_config,
                 )
 
                 # Persist the NEXT member only after this member's target-step
@@ -3547,6 +3811,7 @@ async def run_population(
                         tensorizer=tensorizer,
                         population_prefix=population_prefix,
                         log_prefix="eval_initial",
+                        population_config=population_config,
                     )
                     evaluation["members"].setdefault(member_key, {})[
                         "initial"
@@ -3648,6 +3913,7 @@ async def run_population(
                     model_config=model_config,
                     tensorizer=tensorizer,
                     population_prefix=population_prefix,
+                    population_config=population_config,
                 )
 
                 post_recovery = await evaluate_member_at_step(
@@ -3662,6 +3928,7 @@ async def run_population(
                     tensorizer=tensorizer,
                     population_prefix=population_prefix,
                     log_prefix="eval_recovery",
+                    population_config=population_config,
                 )
                 previous = previous_member_final_result(
                     previous_eval, member_index
@@ -3724,9 +3991,40 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--wandb-name",
+        "--population-prefix",
+        dest="wandb_name",
         required=True,
         help=(
-            "Population prefix. Member runs are named <prefix>-1 ... <prefix>-10."
+            "Population prefix. Member runs are named <prefix>-1 ... <prefix>-N."
+        ),
+    )
+    parser.add_argument(
+        "--initial-weights",
+        type=Path,
+        default=None,
+        help=(
+            "Shared supervised V2 initial weights (default: "
+            f"{SUPERVISED_INITIAL_WEIGHTS}); old tensor schemas are unsupported"
+        ),
+    )
+    parser.add_argument(
+        "--eval-history-limit",
+        "--eval-history-snapshot-limit",
+        dest="eval_history_snapshot_limit",
+        type=int,
+        default=None,
+        help=(
+            "Maximum recent historical ages per evaluation "
+            f"(default: {EVAL_HISTORY_SNAPSHOT_LIMIT}; 0 disables history)"
+        ),
+    )
+    parser.add_argument(
+        "--eval-battles-per-opponent",
+        type=int,
+        default=None,
+        help=(
+            "Completed battles per evaluation matchup "
+            f"(default: {EVAL_BATTLES_PER_OPPONENT}; retries are additional)"
         ),
     )
     parser.add_argument("--no-wandb", action="store_true")
@@ -3762,6 +4060,7 @@ async def main() -> None:
         running_config=running_config,
         model_config=model_config,
         tensorizer=tensorizer,
+        population_config=population_config_from_args(args),
     )
 
 
