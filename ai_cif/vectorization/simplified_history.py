@@ -1,6 +1,9 @@
 from dataclasses import dataclass, field
 from typing import Literal
 
+# The installed SDK has a features <-> classes import cycle. Initializing
+# classes first is its working import order; do not move this below features.
+import showdown_sdk.classes as _showdown_sdk_classes  # noqa: F401
 from showdown_sdk.features import EventFeatures, PokemonRefFeatures
 
 type HpChangeKind = Literal["damage", "heal", "sethp"]
@@ -135,17 +138,22 @@ def build_simplified_history(
 
     entries: list[_InternalEntry] = []
     moves_by_action_id: dict[int, _MoveBuilder] = {}
-    hp_by_pokemon = dict(initial_hp_by_pokemon or {})
+    hp_by_pokemon = _HpTracker(initial_hp_by_pokemon)
 
     for event in history:
+        # A reference carrying both the team slot and protocol ID joins the two
+        # namespaces. Later events may legitimately provide only one of them.
+        hp_by_pokemon.observe(event.source)
+        hp_by_pokemon.observe(event.target)
+
         event_type = event.event_type
 
         if event_type == "move":
             builder = _MoveBuilder(
                 turn=event.turn,
                 action_id=event.action_id,
-                actor=event.source,
-                target=event.target,
+                actor=_tracked_ref(hp_by_pokemon, event.source),
+                target=_tracked_ref(hp_by_pokemon, event.target),
                 move=event.move,
                 success=event.success,
                 does_hit=event.does_hit,
@@ -160,13 +168,14 @@ def build_simplified_history(
             continue
 
         if event_type == "pokemonswitch":
-            if event.source is not None and event.hp_ratio is not None:
-                hp_by_pokemon[_pokemon_key(event.source)] = event.hp_ratio
+            state = hp_by_pokemon.observe(event.source)
+            if state is not None and event.hp_ratio is not None:
+                state.hp_ratio = event.hp_ratio
 
             entries.append(
                 SwitchTacticalEntry(
                     turn=event.turn,
-                    pokemon=event.source,
+                    pokemon=_tracked_ref(hp_by_pokemon, event.source),
                     species=event.species,
                     hp_ratio=event.hp_ratio,
                     baton_pass=_payload_bool(event, "baton_pass"),
@@ -178,7 +187,7 @@ def build_simplified_history(
             entries.append(
                 CantTacticalEntry(
                     turn=event.turn,
-                    pokemon=event.source,
+                    pokemon=_tracked_ref(hp_by_pokemon, event.source),
                     move=event.move,
                     reason=_payload_str(event, "reason"),
                 )
@@ -236,7 +245,7 @@ def _consume_hp_event(
     *,
     event: EventFeatures,
     kind: str,
-    hp_by_pokemon: dict[tuple[str, int | str], float],
+    hp_by_pokemon: _HpTracker,
     moves_by_action_id: dict[int, _MoveBuilder],
 ) -> None:
     target = event.target
@@ -245,11 +254,13 @@ def _consume_hp_event(
     hp_after = event.hp_ratio
 
     if target is not None:
-        key = _pokemon_key(target)
-        hp_before = hp_by_pokemon.get(key)
+        state = hp_by_pokemon.observe(target)
+        assert state is not None
+        hp_before = state.hp_ratio
+        target = state.reference or target
 
         if hp_after is not None:
-            hp_by_pokemon[key] = hp_after
+            state.hp_ratio = hp_after
 
     hp_delta: float | None = None
     if hp_before is not None and hp_after is not None:
@@ -291,21 +302,120 @@ def _consume_hp_event(
     )
 
 
-def _pokemon_key(ref: PokemonRefFeatures) -> tuple[str, int | str]:
-    """Build the most stable available identity key without guessing."""
+type _PokemonKey = tuple[str, str, int | str]
 
+
+@dataclass(eq=False)
+class _HpState:
+    hp_ratio: float | None = None
+    reference: PokemonRefFeatures | None = None
+
+
+class _HpTracker:
+    """HP observations shared by all known aliases of one Pokémon.
+
+    The public initial-HP mapping predates explicit key namespaces. Its keys
+    are converted once, then references carrying slot and ID join those keys
+    into one mutable observation. No species or slot is guessed from an ID.
+    """
+
+    def __init__(
+        self, initial: dict[tuple[str, int | str], float] | None
+    ) -> None:
+        self._states: dict[_PokemonKey, _HpState] = {}
+
+        for key, hp_ratio in (initial or {}).items():
+            self._states[_legacy_key(key)] = _HpState(hp_ratio)
+
+    def observe(self, ref: PokemonRefFeatures | None) -> _HpState | None:
+        if ref is None:
+            return None
+
+        keys = _pokemon_keys(ref)
+        states = [
+            state
+            for key in keys
+            if (state := self._states.get(key)) is not None
+        ]
+
+        # Each key can have at most one state, but slot and ID may independently
+        # resolve to states created at different times. Merge those states when
+        # a richer reference proves that they identify the same Pokémon.
+        unique_states: list[_HpState] = []
+        for state in states:
+            if state not in unique_states:
+                unique_states.append(state)
+
+        if unique_states:
+            state = unique_states[0]
+            for alias_state in unique_states[1:]:
+                if state.hp_ratio is None:
+                    state.hp_ratio = alias_state.hp_ratio
+                state.reference = _merge_refs(
+                    state.reference, alias_state.reference
+                )
+                for key, value in list(self._states.items()):
+                    if value is alias_state:
+                        self._states[key] = state
+        else:
+            state = _HpState()
+
+        state.reference = _merge_refs(state.reference, ref)
+        for key in keys:
+            self._states[key] = state
+
+        return state
+
+
+def _tracked_ref(
+    tracker: _HpTracker, ref: PokemonRefFeatures | None
+) -> PokemonRefFeatures | None:
+    state = tracker.observe(ref)
+    return state.reference if state is not None else ref
+
+
+def _merge_refs(
+    left: PokemonRefFeatures | None, right: PokemonRefFeatures | None
+) -> PokemonRefFeatures | None:
+    if left is None:
+        return right
+    if right is None:
+        return left
+    return PokemonRefFeatures(
+        side=left.side,
+        slot=left.slot if left.slot is not None else right.slot,
+        pokemon_id=(
+            left.pokemon_id if left.pokemon_id is not None else right.pokemon_id
+        ),
+        species=right.species or left.species,
+    )
+
+
+def _legacy_key(key: tuple[str, int | str]) -> _PokemonKey:
+    side, identity = key
+    if isinstance(identity, int):
+        return (side, "slot", identity)
+    if identity.startswith("species:"):
+        return (side, "species", identity.removeprefix("species:"))
+    if identity == "unknown":
+        return (side, "unknown", "unknown")
+    return (side, "id", identity)
+
+
+def _pokemon_keys(ref: PokemonRefFeatures) -> tuple[_PokemonKey, ...]:
+    """Return the explicit, non-conflicting identities present on a reference."""
+
+    keys: list[_PokemonKey] = []
     if ref.slot is not None:
-        return (ref.side, ref.slot)
-
+        keys.append((ref.side, "slot", ref.slot))
     if ref.pokemon_id is not None:
-        return (ref.side, ref.pokemon_id)
-
+        keys.append((ref.side, "id", ref.pokemon_id))
+    if keys:
+        return tuple(keys)
     if ref.species is not None:
-        # Last-resort fallback.  This can collide when a team contains duplicate
-        # species, but it is still preferable to fabricating an identity.
-        return (ref.side, f"species:{ref.species}")
-
-    return (ref.side, "unknown")
+        # Last-resort fallback: duplicate species may still be indistinguishable.
+        return ((ref.side, "species", ref.species),)
+    return ((ref.side, "unknown", "unknown"),)
 
 
 def _payload_str(event: EventFeatures, key: str) -> str | None:

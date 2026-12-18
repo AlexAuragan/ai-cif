@@ -49,4 +49,7 @@ STARTING_WEIGHTS: Path | None = None
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-DATASET_SCHEMA = 2
+# This is the tensor encoding used by generated shards, not merely the
+# manifest layout. Bumping it makes schema-2 manifests fail configuration
+# validation instead of being decoded by the current schema-3 tensorizer.
+DATASET_SCHEMA = 3

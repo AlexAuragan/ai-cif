@@ -5,7 +5,7 @@ import multiprocessing
 import os
 import tempfile
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from itertools import combinations
 from pathlib import Path
 from typing import IO, Any
@@ -22,7 +22,7 @@ from showdown_sdk.models.sdk.team_generators.team_generator import (
     BaseTeamGenerator,
 )
 
-from ai_cif.model.model import BattleModel, create_battle_model
+from ai_cif.model.model import BattleModel, TransformerBattleModel
 from ai_cif.vectorization.tensorizer import (
     DEFAULT_MAX_HISTORY,
     DEFAULT_VOCAB_GEN,
@@ -31,6 +31,12 @@ from ai_cif.vectorization.tensorizer import (
     collate_battles,
 )
 from scripts.utils.battles import run_battle
+from scripts.utils.model import (
+    fingerprinted_checkpoint_label,
+    load_model_checkpoint,
+    tensorizer_from_metadata,
+    tensorizer_metadata,
+)
 from scripts.utils.multithreading import split_battles, worker_initializer
 
 load_dotenv()
@@ -39,7 +45,8 @@ DEFAULT_WEBSOCKET_URL = (
     os.environ.get("DEFAULT_WEBSOCKET_URL")
     or "ws://127.0.0.1:8000/showdown/websocket"
 )
-DATASET_SCHEMA = "ai-cif-policy-state-bank-v1"
+DATASET_SCHEMA = "ai-cif-policy-state-bank-v2"
+SUPPORTED_DATASET_SCHEMAS = {"ai-cif-policy-state-bank-v1", DATASET_SCHEMA}
 ACTION_LABELS = tuple(
     [f"move_{index}" for index in range(1, 5)]
     + [f"switch_{index}" for index in range(1, 7)]
@@ -107,30 +114,14 @@ def _action_to_index(action: tuple[str, int]) -> int:
 
 
 def _tensors_to_json(tensors: BattleTensors) -> dict[str, object]:
-    return {
-        "base_species_ids": tensors.base_species_ids.tolist(),
-        "species_ids": tensors.species_ids.tolist(),
-        "form_ids": tensors.form_ids.tolist(),
-        "move_ids": tensors.move_ids.tolist(),
-        "item_ids": tensors.item_ids.tolist(),
-        "ability_ids": tensors.ability_ids.tolist(),
-        "status_ids": tensors.status_ids.tolist(),
-        "pokemon_numeric": tensors.pokemon_numeric.tolist(),
-        "pokemon_mask": tensors.pokemon_mask.tolist(),
-        "weather_id": tensors.weather_id.item(),
-        "field_numeric": tensors.field_numeric.tolist(),
-        "history_kind": tensors.history_kind.tolist(),
-        "history_move": tensors.history_move.tolist(),
-        "history_species": tensors.history_species.tolist(),
-        "history_form": tensors.history_form.tolist(),
-        "history_actor": tensors.history_actor.tolist(),
-        "history_target": tensors.history_target.tolist(),
-        "history_reason": tensors.history_reason.tolist(),
-        "history_numeric": tensors.history_numeric.tolist(),
-        "history_mask": tensors.history_mask.tolist(),
-        "history_length": tensors.history_length.item(),
-        "action_mask": tensors.action_mask.tolist(),
-    }
+    """Serialize every field so schema additions cannot be dropped silently."""
+    encoded: dict[str, object] = {}
+    for field in fields(tensors):
+        tensor = getattr(tensors, field.name)
+        encoded[field.name] = (
+            tensor.item() if tensor.ndim == 0 else tensor.tolist()
+        )
+    return encoded
 
 
 def _require_list(data: dict[str, object], key: str) -> list[Any]:
@@ -147,90 +138,44 @@ def _require_int(data: dict[str, object], key: str) -> int:
     return value
 
 
+_INTEGER_TENSOR_FIELDS = {
+    "base_species_ids",
+    "base_form_ids",
+    "species_ids",
+    "form_ids",
+    "move_ids",
+    "item_ids",
+    "ability_ids",
+    "status_ids",
+    "history_kind",
+    "history_move",
+    "history_species",
+    "history_form",
+    "history_actor",
+    "history_target",
+    "history_reason",
+}
+_BOOL_TENSOR_FIELDS = {"pokemon_mask", "history_mask", "action_mask"}
+_SCALAR_TENSOR_FIELDS = {"weather_id", "history_length"}
+
+
 def _tensors_from_json(data: dict[str, object]) -> BattleTensors:
-    return BattleTensors(
-        base_species_ids=torch.tensor(
-            _require_list(data, "base_species_ids"), dtype=torch.long
-        ),
-        species_ids=torch.tensor(
-            _require_list(data, "species_ids"), dtype=torch.long
-        ),
-        form_ids=torch.tensor(
-            _require_list(data, "form_ids"), dtype=torch.long
-        ),
-        pokemon_types=torch.tensor(
-            _require_list(data, "pokemon_types"), dtype=torch.float32
-        ),
-        pokemon_base_stats=torch.tensor(
-            _require_list(data, "pokemon_base_stats"), dtype=torch.float32
-        ),
-        move_ids=torch.tensor(
-            _require_list(data, "move_ids"), dtype=torch.long
-        ),
-        move_types=torch.tensor(
-            _require_list(data, "move_types"), dtype=torch.float32
-        ),
-        move_categories=torch.tensor(
-            _require_list(data, "move_categories"), dtype=torch.float32
-        ),
-        move_numeric=torch.tensor(
-            _require_list(data, "move_numeric"), dtype=torch.float32
-        ),
-        item_ids=torch.tensor(
-            _require_list(data, "item_ids"), dtype=torch.long
-        ),
-        ability_ids=torch.tensor(
-            _require_list(data, "ability_ids"), dtype=torch.long
-        ),
-        status_ids=torch.tensor(
-            _require_list(data, "status_ids"), dtype=torch.long
-        ),
-        pokemon_numeric=torch.tensor(
-            _require_list(data, "pokemon_numeric"), dtype=torch.float32
-        ),
-        pokemon_mask=torch.tensor(
-            _require_list(data, "pokemon_mask"), dtype=torch.bool
-        ),
-        weather_id=torch.tensor(
-            _require_int(data, "weather_id"), dtype=torch.long
-        ),
-        field_numeric=torch.tensor(
-            _require_list(data, "field_numeric"), dtype=torch.float32
-        ),
-        history_kind=torch.tensor(
-            _require_list(data, "history_kind"), dtype=torch.long
-        ),
-        history_move=torch.tensor(
-            _require_list(data, "history_move"), dtype=torch.long
-        ),
-        history_species=torch.tensor(
-            _require_list(data, "history_species"), dtype=torch.long
-        ),
-        history_form=torch.tensor(
-            _require_list(data, "history_form"), dtype=torch.long
-        ),
-        history_actor=torch.tensor(
-            _require_list(data, "history_actor"), dtype=torch.long
-        ),
-        history_target=torch.tensor(
-            _require_list(data, "history_target"), dtype=torch.long
-        ),
-        history_reason=torch.tensor(
-            _require_list(data, "history_reason"), dtype=torch.long
-        ),
-        history_numeric=torch.tensor(
-            _require_list(data, "history_numeric"), dtype=torch.float32
-        ),
-        history_mask=torch.tensor(
-            _require_list(data, "history_mask"), dtype=torch.bool
-        ),
-        history_length=torch.tensor(
-            _require_int(data, "history_length"), dtype=torch.long
-        ),
-        action_mask=torch.tensor(
-            _require_list(data, "action_mask"), dtype=torch.bool
-        ),
-    )
+    decoded: dict[str, torch.Tensor] = {}
+    for field in fields(BattleTensors):
+        name = field.name
+        if name in _SCALAR_TENSOR_FIELDS:
+            value: object = _require_int(data, name)
+            dtype = torch.long
+        else:
+            value = _require_list(data, name)
+            if name in _INTEGER_TENSOR_FIELDS:
+                dtype = torch.long
+            elif name in _BOOL_TENSOR_FIELDS:
+                dtype = torch.bool
+            else:
+                dtype = torch.float32
+        decoded[name] = torch.tensor(value, dtype=dtype)
+    return BattleTensors(**decoded)
 
 
 def _open_text(path: Path, mode: str) -> IO[str]:
@@ -425,10 +370,11 @@ def collect_battle_states(
             "state_count": state_count,
             "collector": "SimpleHeuristics_vs_SimpleHeuristics",
             "perspectives": ["a", "b"],
-            "tensorizer": {
-                "max_history": DEFAULT_MAX_HISTORY,
-                "vocab_gen": DEFAULT_VOCAB_GEN,
-            },
+            "tensorizer": tensorizer_metadata(
+                BattleTensorizer(
+                    max_history=DEFAULT_MAX_HISTORY, vocab_gen=DEFAULT_VOCAB_GEN
+                )
+            ),
         }
 
         with _open_text(destination, "wt") as output:
@@ -467,40 +413,65 @@ def collect_battle_states(
     return metadata
 
 
-def _load_model(checkpoint_path: Path, device: torch.device) -> BattleModel:
-    model, _ = create_battle_model(
-        device=device,
-        max_history=DEFAULT_MAX_HISTORY,
-        vocab_gen=DEFAULT_VOCAB_GEN,
+def _load_model(
+    checkpoint_path: Path,
+    device: torch.device,
+    tensorizer: BattleTensorizer | None = None,
+) -> BattleModel | TransformerBattleModel:
+    model, _, _ = load_model_checkpoint(
+        checkpoint_path, device, tensorizer=tensorizer
     )
-
-    checkpoint = torch.load(
-        checkpoint_path, map_location=device, weights_only=False
-    )
-    if not isinstance(checkpoint, dict):
-        raise TypeError(f"Checkpoint {checkpoint_path} must contain a dict")
-
-    if "model" in checkpoint:
-        model_state = checkpoint["model"]
-    else:
-        model_state = checkpoint
-
-    if not isinstance(model_state, dict):
-        raise TypeError(f"Checkpoint {checkpoint_path} has invalid model state")
-
-    model.load_state_dict(model_state)
-    model.eval()
     return model
 
 
 def _model_names(paths: list[Path]) -> list[str]:
-    names = [f"{path.parent.name}/{path.stem}" for path in paths]
+    names = [fingerprinted_checkpoint_label(path) for path in paths]
     if len(set(names)) != len(names):
         raise ValueError(
-            "Model labels are not unique; put checkpoints in uniquely named "
-            + "parent directories"
+            "Duplicate model checkpoint paths/identities are not comparable"
         )
     return names
+
+
+def _state_bank_tensorizer(payload: dict[str, object]) -> BattleTensorizer:
+    metadata = payload.get("tensorizer")
+    if not isinstance(metadata, dict):
+        raise TypeError("State bank is missing tensorizer metadata")
+
+    schema = payload.get("schema")
+    if schema == "ai-cif-policy-state-bank-v1":
+        # V1 banks always used schema 2, before it was written explicitly.
+        if metadata.get("schema_version", 2) != 2:
+            raise ValueError("Legacy v1 state banks must use tensor schema 2")
+    elif schema == DATASET_SCHEMA:
+        # Current banks must opt into their tensor semantics explicitly. Never
+        # let the legacy missing-metadata default reinterpret a current bank.
+        if "schema_version" not in metadata:
+            raise ValueError(
+                "Current state banks require tensorizer.schema_version"
+            )
+    else:
+        raise ValueError(f"Unsupported state-bank schema: {schema!r}")
+    return tensorizer_from_metadata(metadata)
+
+
+def _validate_observation_schema(
+    observation: BattleTensors, tensorizer: BattleTensorizer, index: int
+) -> None:
+    expected_widths = {
+        "pokemon_numeric": tensorizer.pokemon_numeric_dim,
+        "move_numeric": tensorizer.move_numeric_dim,
+        "field_numeric": tensorizer.field_numeric_dim,
+        "history_numeric": tensorizer.history_numeric_dim,
+    }
+    for name, expected in expected_widths.items():
+        tensor = getattr(observation, name)
+        if tensor.shape[-1:] != (expected,):
+            raise ValueError(
+                f"states[{index}].observation.{name} has shape "
+                f"{tuple(tensor.shape)}, incompatible with tensorizer "
+                f"schema {tensorizer.schema_version} width {expected}"
+            )
 
 
 def _load_state_bank(
@@ -511,19 +482,12 @@ def _load_state_bank(
 
     if not isinstance(payload, dict):
         raise TypeError("State-bank JSON root must be an object")
-    if payload.get("schema") != DATASET_SCHEMA:
+    if payload.get("schema") not in SUPPORTED_DATASET_SCHEMAS:
         raise ValueError(
             f"Unsupported state-bank schema: {payload.get('schema')!r}"
         )
 
-    tensorizer_config = payload.get("tensorizer")
-    if not isinstance(tensorizer_config, dict):
-        raise TypeError("State bank is missing tensorizer metadata")
-
-    if tensorizer_config.get("max_history") != DEFAULT_MAX_HISTORY:
-        raise ValueError("State bank uses a different max_history")
-    if tensorizer_config.get("vocab_gen") != DEFAULT_VOCAB_GEN:
-        raise ValueError("State bank uses a different vocab_gen")
+    tensorizer = _state_bank_tensorizer(payload)
 
     raw_states = payload.get("states")
     if not isinstance(raw_states, list):
@@ -540,14 +504,16 @@ def _load_state_bank(
         if not isinstance(observation, dict):
             raise TypeError(f"states[{index}].observation must be an object")
 
-        observations.append(_tensors_from_json(observation))
+        decoded = _tensors_from_json(observation)
+        _validate_observation_schema(decoded, tensorizer, index)
+        observations.append(decoded)
         metadata_states.append(raw_state)
 
     return payload, metadata_states, observations
 
 
 def _infer_model(
-    model: BattleModel,
+    model: BattleModel | TransformerBattleModel,
     observations: list[BattleTensors],
     *,
     device: torch.device,
@@ -628,6 +594,7 @@ def compare_models(
     torch_device = torch.device(device)
 
     dataset, state_metadata, observations = _load_state_bank(bank_path)
+    dataset_tensorizer = _state_bank_tensorizer(dataset)
     if not observations:
         raise ValueError("State bank contains no observations")
 
@@ -643,7 +610,7 @@ def compare_models(
 
     for name, path in zip(names, paths, strict=True):
         print(f"Evaluating {name} on {len(observations):,} states")
-        model = _load_model(path, torch_device)
+        model = _load_model(path, torch_device, tensorizer=dataset_tensorizer)
         probabilities, values, entropy, confidence = _infer_model(
             model, observations, device=torch_device, batch_size=batch_size
         )
@@ -665,6 +632,7 @@ def compare_models(
 
         model_summaries[name] = {
             "checkpoint": str(path),
+            "architecture": model.architecture,
             "mean_entropy": float(entropy.mean().item()),
             "mean_top1_probability": float(confidence.mean().item()),
             "mean_value": float(values.mean().item()),
@@ -743,6 +711,7 @@ def compare_models(
         "format": dataset.get("format"),
         "battle_count": dataset.get("battles"),
         "state_count": len(observations),
+        "tensorizer": tensorizer_metadata(dataset_tensorizer),
         "models": model_summaries,
         "pairs": pair_summaries,
     }

@@ -3,7 +3,7 @@ import asyncio
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import torch
 from showdown_sdk.classes.client import Client
@@ -14,24 +14,13 @@ from showdown_sdk.vectorizer import VectorizerConfig, vectorize_battle_features
 from tqdm import tqdm
 
 from ai_cif.inference.combat_handler import NeuralCombatHandler
-from ai_cif.model.config import ModelConfig
-from ai_cif.model.model import BattleModel
 from ai_cif.vectorization.simplified_history import (
     SimplifiedHistoryEntry,
     build_simplified_history,
     tail_simplified_history,
 )
-from ai_cif.vectorization.tensorizer import (
-    CANT_REASON_VOCAB_SIZE,
-    FIELD_NUMERIC_DIM,
-    HISTORY_KIND_VOCAB_SIZE,
-    HISTORY_NUMERIC_DIM,
-    HISTORY_REF_VOCAB_SIZE,
-    POKEMON_NUMERIC_DIM,
-    STATUS_VOCAB_SIZE,
-    WEATHER_VOCAB_SIZE,
-    BattleTensorizer,
-)
+from ai_cif.vectorization.tensorizer import BattleTensorizer
+from scripts.utils.model import AnyBattleModel, load_model_checkpoint
 
 DEFAULT_WEBSOCKET_URL = "ws://127.0.0.1:8000/showdown/websocket"
 
@@ -87,10 +76,14 @@ class RecordingRandomHandler(RandomMoveCombatHandler):
         history_length: int,
         tactical_history_length: int,
         switch_chance: float = 0.1,
+        ranking_handler: (
+            RandomMoveCombatHandler | NeuralCombatHandler | None
+        ) = None,
     ) -> None:
         super().__init__(switch_chance=switch_chance)
 
         self.player = player
+        self.ranking_handler = ranking_handler
         self.vectorizer_config = VectorizerConfig(history_length=history_length)
         self.tactical_history_length = tactical_history_length
 
@@ -131,7 +124,12 @@ class RecordingRandomHandler(RandomMoveCombatHandler):
                 0, features.field.turn - oldest_recent_turn + 1
             )
 
-        ranked_actions = super().select_top_actions(battle_state)
+        if self.ranking_handler is None:
+            ranked_actions = super().select_top_actions(battle_state)
+        else:
+            ranked_actions = self.ranking_handler.select_top_actions(
+                battle_state
+            )
 
         self._global_decision_index += 1
         self._battle_decision_index += 1
@@ -297,39 +295,46 @@ async def generate(
     output: Path,
     switch_chance: float,
     team_seed: int,
+    checkpoint: Path | None = None,
+    model: AnyBattleModel | None = None,
+    tensorizer: BattleTensorizer | None = None,
 ) -> None:
+    """Record the JSONL contract, using a supplied policy when provided.
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    With no checkpoint or model this is explicitly a random-policy recorder;
+    it never substitutes an untrained neural network for a requested model.
+    """
+    if checkpoint is not None and model is not None:
+        raise ValueError("Provide either checkpoint or model, not both")
 
-    tensorizer = BattleTensorizer(max_history=32, vocab_gen=4)
+    if checkpoint is not None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        model, tensorizer, _ = load_model_checkpoint(checkpoint, device)
+    else:
+        device = torch.device("cpu")
 
-    config = ModelConfig(
-        species_count=tensorizer.species_vocab_size,
-        form_count=tensorizer.form_vocab_size,
-        move_count=tensorizer.move_vocab_size,
-        item_count=tensorizer.item_vocab_size,
-        ability_count=tensorizer.ability_vocab_size,
-        status_count=STATUS_VOCAB_SIZE,
-        weather_count=WEATHER_VOCAB_SIZE,
-        tactical_event_type_count=HISTORY_KIND_VOCAB_SIZE,
-        history_ref_count=HISTORY_REF_VOCAB_SIZE,
-        history_reason_count=CANT_REASON_VOCAB_SIZE,
+    ranking_handler = None
+    if model is not None:
+        if tensorizer is None:
+            raise ValueError("A tensorizer is required with a supplied model")
+        ranking_handler = NeuralCombatHandler(
+            # Both architectures implement the same forward contract; the
+            # handler's annotation still names only the original MLP class.
+            model=cast(Any, model),
+            tensorizer=tensorizer,
+            device=device,
+        )
+
+    recording_handler = RecordingRandomHandler(
+        player="checkpoint" if model is not None else "random",
+        history_length=history_length,
+        tactical_history_length=tactical_history_length,
+        switch_chance=switch_chance,
+        ranking_handler=ranking_handler,
     )
+    random_handler = RandomMoveCombatHandler(switch_chance=switch_chance)
 
-    model = BattleModel(
-        config=config,
-        pokemon_numeric_feature_count=POKEMON_NUMERIC_DIM,
-        field_numeric_feature_count=FIELD_NUMERIC_DIM,
-        tactical_numeric_feature_count=HISTORY_NUMERIC_DIM,
-    )
-
-    neural_handler = NeuralCombatHandler(
-        model=model, tensorizer=tensorizer, device=device
-    )
-
-    random_handler = RandomMoveCombatHandler()
-
-    client_1 = Client(websocket_url, combat_handler=neural_handler)
+    client_1 = Client(websocket_url, combat_handler=recording_handler)
     client_2 = Client(websocket_url, combat_handler=random_handler)
 
     team_generator: SampleTeamGenerator | None = None
@@ -351,9 +356,16 @@ async def generate(
         )
 
         for battle_number in progress:
+            record_mark = recording_handler.start_battle()
             await run_battle(
                 client_1, client_2, fmt=fmt, team_generator=team_generator
             )
+            battle_records = recording_handler.records_since(record_mark)
+            append_records(
+                output, battle=battle_number, fmt=fmt, records=battle_records
+            )
+            _print_summary(battle_records)
+            recording_handler.records.clear()
 
     finally:
         await asyncio.gather(
@@ -397,6 +409,15 @@ def parse_args() -> argparse.Namespace:
         help="JSONL output path",
     )
     parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help=(
+            "Neural checkpoint whose policy rankings are recorded. "
+            "Without it, the script explicitly records a random policy."
+        ),
+    )
+    parser.add_argument(
         "--switch-chance",
         type=float,
         default=0.1,
@@ -438,6 +459,7 @@ async def async_main() -> None:
         output=args.output,
         switch_chance=args.switch_chance,
         team_seed=args.team_seed,
+        checkpoint=args.checkpoint,
     )
 
 

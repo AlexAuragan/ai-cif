@@ -9,27 +9,28 @@ from pathlib import Path
 import torch
 from torch import Tensor
 
+from ai_cif.model.model import BattleModel, TransformerBattleModel
+from ai_cif.training.trajectory import PackedRollout
 from scripts.train_population import (
     MODEL_CONFIG,
     REWARD_CONFIG,
     RUNNING_CONFIG,
     TENSORIZER,
+    TRAINING_MODEL_KEY,
     OpponentChoice,
     PopulationGpuInferenceBroker,
-    TRAINING_MODEL_KEY,
     collect_trajectories_multiprocess,
     population_gpu_worker_initializer,
 )
-
-from ai_cif.model.model import BattleModel, TransformerBattleModel
-from ai_cif.training.trajectory import PackedRollout
 from scripts.utils.gpu import SharedBattleBuffer
-from scripts.utils.model import create_model
+from scripts.utils.model import create_model, save_checkpoint
 
 ORACLE_ENV = "SHOWDOWN_USE_REQUEST_STATE"
 OPPONENT_MODEL_KEY = "critic_warmup_opponent"
 
-DEFAULT_INPUT = Path("data/models/platinium/platinium_00300_privileged_critic.pt")
+DEFAULT_INPUT = Path(
+    "data/models/platinium/platinium_00300_privileged_critic.pt"
+)
 DEFAULT_OUTPUT = Path(
     "data/models/platinium/platinium_00300_privileged_critic.pt"
 )
@@ -403,11 +404,13 @@ async def main() -> None:
 
     _assert_non_critic_unchanged(model, actor_before)
 
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-
-    torch.save(
-        {
-            "model": model.state_dict(),
+    save_checkpoint(
+        path=args.output,
+        model=model,
+        optimizer=optimizer,
+        iteration=0,
+        tensorizer=TENSORIZER,
+        extra_payload={
             "critic_warmup": {
                 "source": str(args.input),
                 "battles": args.battles,
@@ -423,9 +426,8 @@ async def main() -> None:
                     "enemy_hp_weight": REWARD_CONFIG.enemy_hp_weight,
                     "speed_weight": REWARD_CONFIG.speed_weight,
                 },
-            },
+            }
         },
-        args.output,
     )
 
     print(f"Saved warmed checkpoint to {args.output}")

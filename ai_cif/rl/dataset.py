@@ -4,6 +4,7 @@ import json
 import multiprocessing
 import random
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from typing import Any
 
 import torch
 
@@ -27,6 +28,7 @@ from ai_cif.rl.manifest import (
     load_cached_manifest,
     next_battle_id,
 )
+from ai_cif.rl.storage import atomic_write_text
 
 
 def generate_battles() -> None:
@@ -67,10 +69,14 @@ def generate_battles() -> None:
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-    manifest = load_cached_manifest()
+    # Incomplete manifests are valid here: generation must be resumable. BC
+    # training uses the strict default and rejects this same partial manifest.
+    manifest = load_cached_manifest(require_complete=False)
 
     if manifest is None:
         manifest = build_manifest()
+
+    highest_recovered_battle_id = -1
 
     # First recover shards that were completely written by an earlier
     # interrupted run but never made it into manifest.json.
@@ -103,6 +109,12 @@ def generate_battles() -> None:
 
                 actual_battles = int(torch.unique(battle_ids).numel())
 
+                if battle_ids.numel() > 0:
+                    highest_recovered_battle_id = max(
+                        highest_recovered_battle_id,
+                        int(battle_ids.max().item()),
+                    )
+
                 if actual_battles != expected_battles:
                     raise RuntimeError(
                         f"Existing orphan shard {path} contains "
@@ -121,14 +133,17 @@ def generate_battles() -> None:
                     int(manifest.get(battle_key, 0)) + actual_battles
                 )
 
+    if highest_recovered_battle_id >= 0 and "next_battle_id" in manifest:
+        manifest["next_battle_id"] = max(
+            next_battle_id(manifest), highest_recovered_battle_id + 1
+        )
+
     for split in ("train", "validation"):
         manifest[split].sort()
 
     save_manifest(manifest)
 
-    battle_id = next_battle_id(manifest)
-
-    jobs: list[dict] = []
+    jobs: list[dict[str, Any]] = []
 
     for share_index, random_share in enumerate(SEMI_RANDOM_SHARES):
         share_tag = f"{round(random_share * 100):03d}"
@@ -154,19 +169,30 @@ def generate_battles() -> None:
                         f"Shard exists but was not recovered: {path}"
                     )
 
-                battle_ids = list(range(battle_id, battle_id + count))
-                battle_id += count
-
                 jobs.append(
                     {
                         "path": str(path.resolve()),
                         "name": name,
                         "split": split,
-                        "battle_ids": battle_ids,
+                        "battle_count": count,
                         "random_share": random_share,
                         "seed": (SEED + share_index * 100_000 + start),
                     }
                 )
+
+    # Do not deserialize legacy shards when there is no work to schedule.
+    # Reserve the full ID range before starting workers so an interrupted run
+    # can never reuse IDs belonging to unfinished jobs or orphaned shards.
+    if jobs:
+        battle_id = next_battle_id(manifest)
+
+        for job in jobs:
+            count = job.pop("battle_count")
+            job["battle_ids"] = list(range(battle_id, battle_id + count))
+            battle_id += count
+
+        manifest["next_battle_id"] = battle_id
+        save_manifest(manifest)
 
     random.Random(SEED).shuffle(jobs)
 
@@ -243,7 +269,7 @@ def generate_battles() -> None:
     print(f"Total: {TRAIN_BATTLES + VALIDATION_BATTLES} battles")
 
 
-def save_manifest(manifest: dict) -> None:
-    (DATA_DIR / "manifest.json").write_text(
-        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+def save_manifest(manifest: dict[str, Any]) -> None:
+    atomic_write_text(
+        json.dumps(manifest, indent=2) + "\n", DATA_DIR / "manifest.json"
     )

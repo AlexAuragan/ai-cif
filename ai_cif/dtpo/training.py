@@ -57,7 +57,8 @@ def _policy_objective(
 
     surrogate = torch.minimum(ratio * advantages, clipped_ratio * advantages)
 
-    return surrogate.sum()
+    # Mean keeps the latent gradient step independent of rollout size.
+    return surrogate.mean()
 
 
 def _entropy(probabilities: np.ndarray) -> float:

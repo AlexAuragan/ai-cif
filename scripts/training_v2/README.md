@@ -1,0 +1,393 @@
+# Standalone training workflow
+
+Run **one numbered script at a time** from the repository root. These are small
+adapters around the existing implementations, not a second training framework.
+They do not start a server, generate synthetic battles, or select an untested
+checkpoint automatically.
+
+```bash
+cd /home/alex/Projects/ai-cif
+uv run --no-sync scripts/training_v2/01_generate_data.py --help
+```
+
+After the environment setup below, `--no-sync` preserves the CPU/ROCm extra or
+custom CUDA environment you selected. The scripts also work from another
+current directory: relative input/output paths are resolved from this
+repository root. Argument lists and subprocesses are used directly; no shell
+command construction is involved.
+
+## What each improvement means
+
+1. **Data first:** build a dataset and a manifest before training. The existing
+   collector plays a semi-random mixture, records decisions from both players,
+   resolves labels to legal actions, and keeps train and validation shards
+   separate. Stage 2 rejects an incomplete or incompatible manifest.
+2. **Behavior cloning (BC):** first teach the policy to imitate those recorded
+   actions. Validation chooses `best.pt`, rather than assuming the last epoch is
+   best. This is supervised policy learning; this dataset has no value targets.
+3. **Privileged-critic warm start:** hold the BC actor and every non-critic
+   parameter fixed. Train only the privileged critic on outcomes collected from
+   live games, and save the result as a new checkpoint. The upstream warmup
+   verifies that non-critic weights are bit-for-bit unchanged.
+4. **PPO population self-play:** start every member from the same warmed model,
+   then train against the simple-heuristics, current-population, and bounded
+   historical-opponent mixtures configured by the existing trainer.
+5. **Bounded pools and evaluated checkpoints:** snapshots mark round
+   boundaries; `latest.pt` supports resume. Training history defaults to at most
+   10 references. Evaluation history defaults to at most 8 recent ages and one
+   competitor per age, plus the fixed baseline/heuristic opponents. Those are
+   bounds on model/history counts, not a promise that evaluation is quick.
+6. **A public value signal:** with oracle observations, PPO trains the selected
+   privileged value estimate for advantage estimation and also applies
+   `public_value_loss` to the public value head. The public signal remains
+   available when evaluation has no privileged state. The existing PPO default
+   `public_value_coef` is `0.5`; stage 4 exposes it through
+   `--set-ppo public_value_coef=...`.
+7. **Reproducibility with honest limits:** the existing code seeds workers and
+   phases, uses team seeds, and saves/restores RNG state where implemented. A
+   live server, asynchronous battle completion, retries, and hardware kernels
+   still prevent a promise of bit-identical runs. Record the full command,
+   seed, dependency lock, source revision, and server revision. Always reuse
+   the same settings and prefix for a resume.
+
+## Prerequisites
+
+- Python **3.14 or newer**, as required by `pyproject.toml`.
+- `uv` or an equivalent Python environment with the locked dependencies.
+- The repository and its `showdown-sdk` dependency. The SDK source is declared
+  in `pyproject.toml`; these wrappers do not vendor or replace it.
+- Enough disk space for the selected dataset, checkpoint count, and optimizer
+  state. Check the actual sizes during the smoke run before scaling up.
+
+### CPU, CUDA, and ROCm
+
+The repository defines two mutually exclusive PyTorch extras:
+
+```bash
+# CPU build for data generation, BC, and CPU-only inspection
+uv sync --extra cpu
+
+# AMD ROCm build, using the ROCm 7.2 wheel index declared in pyproject.toml
+uv sync --extra rocm
+```
+
+Do not request both extras together. They have different wheel indexes and are
+explicitly marked as conflicting.
+
+There is **no separate CUDA/NVIDIA or `cuda` extra** in this repository.
+Stages 3 and 4 simply require `torch.cuda.is_available()` and then use PyTorch's
+`"cuda"` device API, which is also how the ROCm build is addressed. To run them
+on NVIDIA, supply a compatible CUDA-enabled PyTorch environment yourself and
+verify it with the same check; this guide does not claim an unconfigured CUDA
+wheel setup.
+
+```bash
+uv run --no-sync python -c "import torch; print(torch.__version__); \
+print(torch.version.cuda, torch.version.hip, torch.cuda.is_available())"
+```
+
+| Stage | CPU | CUDA/ROCm device |
+| --- | --- | --- |
+| 01 data generation | Supported; most collection work is Python/SDK/server work | Not required |
+| 02 BC | Supported automatically | Optional; choose with `--device auto` or `--device cuda` |
+| 03 critic warmup | Not accepted by the upstream trainer | Required |
+| 04 population PPO | Not accepted by the upstream trainer | Required |
+| 05 selected evaluation | The selected GPU evaluator does not run neural models on CPU | Required |
+
+For CPU-only evaluation, the older `scripts/eval.py` exists, but it hardcodes
+`data/models` and `experiments/scores.csv` and does not resume a partially
+completed matchup. Stage 5 deliberately uses `scripts/eval_gpu.py`, which has
+explicit paths and resumable matchups, rather than hiding those limitations.
+
+The lockfile contains CPU Torch/Torchvision wheels for Linux AArch64 and macOS
+ARM64. That does **not** establish ROCm or CUDA support on ARM, and stages 3–5
+still enforce their accelerator requirement. No ARM-specific server or GPU
+setup is supplied by this repository.
+
+### External Pokémon Showdown server
+
+A running, protocol-compatible **external Pokémon Showdown server is required
+before stages 01, 03, 04, and 05**. None is bundled or launched here. The usual
+endpoint is:
+
+```text
+ws://127.0.0.1:8000/showdown/websocket
+```
+
+Set `--url`, or set `DEFAULT_WEBSOCKET_URL` in the environment or the root
+`.env` file where supported. The server must permit the bot logins, challenges,
+formats, and concurrency used by these jobs. All training examples use
+`gen4randombattle`; stage 1's existing BC collector explicitly requires that
+format. Stage 5 may evaluate another format only when its checkpoints and
+configuration are compatible.
+
+Stages 3 and 4 request privileged state with `SHOWDOWN_USE_REQUEST_STATE`.
+Your server/SDK combination must actually provide oracle/request-state data.
+Stage 3 fails if collected rollouts contain no oracle observations. Do not
+mistake a successful websocket connection for proof of oracle support. Server
+installation and launch commands are outside this repository.
+
+## Start with a small validation
+
+The examples below use separate `*-smoke` paths so they do not mix with a full
+run. They exercise plumbing and checkpoint compatibility; they are **not**
+expected to produce a strong policy or useful performance estimates.
+
+Start the server first, then wait for each command to finish successfully before
+starting the next. For stages 3–5, verify the accelerator check first.
+
+### 01 — Generate a tiny complete dataset
+
+```bash
+uv run --no-sync scripts/training_v2/01_generate_data.py \
+  --url ws://127.0.0.1:8000/showdown/websocket \
+  --data-dir data/bc-smoke \
+  --train-battles-per-share 1 \
+  --validation-battles-per-share 1 \
+  --shard-battles 1 \
+  --workers 1 \
+  --seed 42
+```
+
+There are 11 semi-random shares, so this requests 11 train + 11 validation
+battles. Upstream collection uses one PyTorch thread per worker. Outputs:
+
+```text
+data/bc-smoke/manifest.json
+data/bc-smoke/train_*.pt
+data/bc-smoke/validation_*.pt
+```
+
+**Prerequisite:** compatible external server. **Resume:** rerun the identical
+command. Completed manifest shards are skipped, completed orphan shards are
+recovered, and incomplete work is retried. Keep all count/path/seed options
+unchanged; an incompatible existing manifest is rejected, so use a new data
+directory for a different configuration.
+
+The default is instead a large 10,000 train + 1,000 validation battles **per
+share** (121,000 total), with 24 workers. Do not launch that accidentally on a
+small VM.
+
+### 02 — Train and validate BC
+
+```bash
+uv run --no-sync scripts/training_v2/02_train_behavior_cloning.py \
+  --data-dir data/bc-smoke \
+  --output-dir checkpoints/bc-smoke \
+  --epochs 1 \
+  --patience 1 \
+  --batch-size 64 \
+  --train-battles-per-share 1 \
+  --validation-battles-per-share 1 \
+  --shard-battles 1 \
+  --device auto \
+  --seed 42
+```
+
+**Prerequisite:** a complete manifest from stage 1 with the same format,
+vectorization schema, seed, battle counts and shard size. Reuse stage 1's
+`--train-battles-per-share`, `--validation-battles-per-share` and
+`--shard-battles` values here whenever you changed them. No Showdown server is
+needed for this stage. Outputs:
+
+```text
+checkpoints/bc-smoke/best.pt
+checkpoints/bc-smoke/metrics.jsonl
+```
+
+Epoch 0 records the initialization baseline. Checkpoint selection maximizes
+held-out `choice_agreement`, then minimizes held-out `choice_ce`.
+`best.pt` intentionally contains model weights but no BC optimizer state.
+
+**Resume:** there is no epoch/optimizer resume. Rerunning starts again, truncates
+`metrics.jsonl`, and replaces `best.pt` according to the new run's validation.
+Use another output directory to preserve earlier results. `--starting-weights`
+initializes a new BC run; it is not a resume.
+
+### 03 — Warm only the oracle critic
+
+```bash
+uv run --no-sync scripts/training_v2/03_warm_oracle_critic.py \
+  --input checkpoints/bc-smoke/best.pt \
+  --output checkpoints/critic-smoke/critic.pt \
+  --battles 2 \
+  --batch-battles 1 \
+  --epochs 1 \
+  --minibatch-size 64 \
+  --workers 1 \
+  --threads 1 \
+  --battle-lanes 1 \
+  --gpu-batch-size 2 \
+  --team-seed 42
+```
+
+**Prerequisites:** stage-2 `best.pt` (or another compatible V2 actor), a
+CUDA/ROCm device, and an oracle-capable server. The default input is
+`checkpoints/bc-semi-random-gen4/best.pt`; the default output is
+`checkpoints/critic-warmup/critic.pt`. Unlike the upstream default, this adapter
+refuses to use the same file for input and output.
+
+The output is the path passed to `--output`. The underlying critic trainer has
+fixed model/tensorizer settings, format, reward, and PPO-population imports;
+this wrapper changes only its supported arguments and existing `RunningConfig`
+fields. It is not a general architecture converter.
+
+**Resume:** warmup saves only at the end. An interruption loses that invocation's
+progress; restart it from the BC input. Rerunning writes the selected output, so
+use a new output path if the previous warmed model must be preserved.
+
+### 04 — Run tiny bounded population PPO
+
+```bash
+uv run --no-sync scripts/training_v2/04_train_population.py \
+  --population-prefix smoke-population \
+  --initial-weights checkpoints/critic-smoke/critic.pt \
+  --population-size 2 \
+  --steps-per-round 1 \
+  --last-step 1001 \
+  --historical-pool-size 2 \
+  --max-recovery-blocks 0 \
+  --eval-history-limit 0 \
+  --eval-battles-per-opponent 1 \
+  --no-wandb \
+  --set-training rollout_battles=1 eval_interval=1 team_seed=42 \
+  --set-ppo epochs=1 minibatch_size=64 public_value_coef=0.5 \
+  --set-running workers=1 threads=1 battle_lanes=1 eval_battle_lanes=1 gpu_batch_size=2
+```
+
+This runs one PPO update per member (step 1000 to 1001), then a small bounded
+evaluation. It disables history-heavy evaluation and recovery only for this
+plumbing check. The normal upstream target is step 10,000, with four members,
+10 steps per round, and recovery enabled. `TrainingConfig.iterations` does not
+control this population loop; `--last-step` is the explicit stopping boundary.
+
+**Prerequisites:** the same warmed checkpoint for every member, accelerator,
+and oracle-capable server. The prefix must be one filename, not a relative or
+absolute path. Use a fresh prefix for any change to population size, round
+timeline, initial weights, checkpoint directory, or other run-defining
+settings.
+
+With the default checkpoint directory, outputs are:
+
+```text
+checkpoints/smoke-population/population_state.json
+checkpoints/smoke-population/eval_results/iteration_01001.json
+checkpoints/smoke-population-1/latest.pt
+checkpoints/smoke-population-1/iteration_01001.pt
+checkpoints/smoke-population-2/latest.pt
+checkpoints/smoke-population-2/iteration_01001.pt
+```
+
+Each PPO update writes `latest.pt`; round boundaries write
+`iteration_NNNNN.pt`. Recovery can intentionally replace a logical-step
+checkpoint. Population evaluation JSON is saved during evaluation/recovery and
+marked complete at the end. Full runs can create additional member directories
+and evaluation checkpoints.
+
+**Resume:** rerun the exact same command. The existing trainer consumes
+`population_state.json`, member progress, and evaluation JSON; it can also infer
+some lost coordinator state from checkpoints. It does not turn a different
+configuration into a compatible resume. There is no automatic “best member”
+checkpoint. Use completed evaluation JSON and stage-5 results to choose one.
+
+The `--set-*` values use **`key=value`**, not separate key/value arguments.
+Useful `--set-running` fields include `url=...`, `checkpoint_dir=...`,
+`workers=...`, `threads=...`, `battle_lanes=...`, `eval_battle_lanes=...`, and
+`gpu_batch_size=...`. Keep the same team seed and opponent/reward/PPO settings
+for an uninterrupted run.
+
+### 05 — Evaluate selected population checkpoints
+
+This command evaluates both explicit round checkpoints against each other and
+the evaluator's four built-in policies:
+
+```bash
+uv run --no-sync scripts/training_v2/05_evaluate_population.py \
+  --checkpoint checkpoints/smoke-population-1/iteration_01001.pt \
+  --checkpoint checkpoints/smoke-population-2/iteration_01001.pt \
+  --scores experiments/smoke-population/scores.csv \
+  --battles 1 \
+  --workers 1 \
+  --battle-lanes 1 \
+  --worker-torch-threads 1 \
+  --gpu-batch-size 2 \
+  --team-seed 42 \
+  --format gen4randombattle
+```
+
+**Prerequisites:** existing selected checkpoints, compatible accelerator and
+server. Outputs are appended/updated in the chosen CSV after every completed
+matchup. Prefer completed round checkpoints over a changing `latest.pt` when
+publishing or comparing results.
+
+Explicit `--checkpoint` options are placed in numbered subdirectories of an
+isolated temporary symlink view, so the evaluator cannot accidentally discover
+every `.pt` under `checkpoints/`. Same-named checkpoints from different
+population members are supported. Alternatively, `--models-dir` selects a
+prepared directory; the upstream evaluator includes **all** `*.pt` files
+recursively below it.
+
+For `N` explicit checkpoints there are `N + 4` participants including
+`random`, `MaxBasePower`, `SimpleHeuristics`, and `BetterHeuristics`.
+Combinations with replacement, including self-play, give
+`(N + 4)(N + 5) / 2` matchups. Thus the two-checkpoint smoke command has 21
+matchups, not one match. Scale `--battles` only after checking this count.
+
+**Resume:** rerun with the same checkpoint selection, format, score path, and
+battle target. A row already at the target is skipped; a lower count is extended
+by the remaining battles. An unfinished current matchup is not committed.
+Neural labels include stable relative paths and a file-hash prefix, so modified
+weights do not silently reuse old rows. Keep score files separate when a
+different comparison is clearer.
+
+## Checkpoint compatibility and clean handoffs
+
+- Use the stage-1 generator in this directory, not the older JSONL recorder,
+  when training through `ai_cif.rl` BC.
+- Use `best.pt`, not an arbitrary last epoch, as the normal stage-3 input.
+- Use the warmed critic output as one shared stage-4 `--initial-weights` value;
+  do not resume members from different initial models.
+- Only mix compatible V2 architecture/tensorizer checkpoints. Population member
+  snapshots enforce `transformer-v2+tensorizer-v3`. Schema-2 datasets cannot be
+  reused for new BC: regenerate them with stage 1. Legacy model inference remains
+  available through the explicit schema-2 compatibility loader; it is not a silent
+  conversion of old form embeddings or population histories.
+- Do not delete in-use warmup inputs, member snapshots referenced by historical
+  schedules, score CSVs, or `population_state.json` during a resume.
+- `--no-wandb` is convenient for local validation. Without it, configure W&B;
+  the population prefix also forms member run identities.
+- Keep smoke and real output paths separate. These adapters intentionally do
+  not delete old runs or globally optimize training parameters.
+
+## Upstream surfaces adapted here
+
+These constraints are reported rather than fixed in the upstream files:
+
+- `scripts/train_rl.py` combines generation and BC and has no CLI. Stages 1 and
+  2 call `ai_cif.rl.generate_battles()` and `train_model("transformer")`
+  separately and bridge the code-based configuration in their own processes.
+- The critic and population scripts expose only part of their runtime/topology
+  configuration through argparse. The wrappers adapt existing config objects or
+  constants before delegating to their `main()` functions.
+- `PPOConfig` contains `public_value_coef`, but the upstream override type map
+  omits it. Stage 4 registers that existing field in its own process so the
+  normal `--set-ppo` parser can consume it.
+- The population stopping timeline is code-based; `--last-step` and the other
+  bounded topology options adapt it without duplicating training logic.
+- The evaluated result and resume behavior differs between `eval.py` and
+  `eval_gpu.py` as described above.
+
+## Static validation only
+
+These checks do not connect to Showdown and do not run training:
+
+```bash
+uv run --no-sync python -m unittest tests.test_training_v2_scripts
+uv run --no-sync python -m compileall -q scripts/training_v2
+uv run --no-sync ruff check scripts/training_v2 tests/test_training_v2_scripts.py
+```
+
+The unit tests compile each wrapper, run every `--help`, exercise BC option
+propagation with a complete small-manifest layout, verify same-named evaluation
+checkpoint selection, and check nested `ai_cif` package discovery. A wheel
+build/package-content inspection is also useful before publishing a dist.

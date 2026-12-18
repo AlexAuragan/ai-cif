@@ -16,6 +16,7 @@ from pathlib import Path
 from time import perf_counter
 
 import torch
+import wandb
 from dotenv import load_dotenv
 from showdown_sdk.classes.client import Client
 from showdown_sdk.classes.combat_handler import SimpleHeuristicsCombatHandler
@@ -28,7 +29,6 @@ from showdown_sdk.models.sdk.team_generators.team_generator import (
     BaseTeamGenerator,
 )
 
-import wandb
 from ai_cif.inference.combat_handler import AsyncNeuralCombatHandler
 from ai_cif.model.config import ModelConfig
 from ai_cif.training.combat_handler import AsyncTrainingCombatHandler
@@ -708,7 +708,9 @@ async def train(
     starting_weights = (
         Path(args.starting_weights) if args.starting_weights else None
     )
-    model = create_model(device, model_config, starting_weights)
+    model = create_model(
+        device, model_config, "transfomer", starting_weights=starting_weights
+    )
     model.eval()
 
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
@@ -1072,6 +1074,7 @@ async def train(
                         model=model,
                         optimizer=optimizer,
                         iteration=iteration,
+                        tensorizer=tensorizer,
                     )
                     save_checkpoint(
                         path=(
@@ -1082,6 +1085,7 @@ async def train(
                         model=model,
                         optimizer=optimizer,
                         iteration=iteration,
+                        tensorizer=tensorizer,
                     )
 
                 if wandb_run is not None:

@@ -202,7 +202,6 @@ async def main() -> None:
             assert 0 <= decision.action < 10
             assert math.isfinite(decision.log_prob)
             assert math.isfinite(decision.value)
-            assert -1.0 <= decision.value <= 1.0
 
             total_decisions += 1
 

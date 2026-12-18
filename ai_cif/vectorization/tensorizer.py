@@ -1,6 +1,10 @@
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final
 
+# The installed SDK has a features <-> classes import cycle. Initializing
+# classes first is its working import order; do not move this below features.
+import showdown_sdk.classes as _showdown_sdk_classes  # noqa: F401
 import torch
 from showdown_sdk.features import (
     BattleFeatures,
@@ -38,6 +42,20 @@ ACTION_COUNT: Final = 10
 DEFAULT_MAX_HISTORY: Final = 32
 DEFAULT_VOCAB_GEN: Final = 4
 
+TENSOR_SCHEMA_VERSION: Final = 3
+DEFAULT_TENSOR_SCHEMA_VERSION: Final = TENSOR_SCHEMA_VERSION
+LEGACY_TENSOR_SCHEMA_VERSION: Final = 2
+SUPPORTED_TENSOR_SCHEMA_VERSIONS: Final = frozenset({2, 3})
+
+# Schema 2 encoded SDK form 0 as token 1, colliding with UNKNOWN. Schema 3
+# allocates token 2 to every base/cosmetic form and token raw_form + 2 to every
+# alternate form. Form embeddings therefore gain one row and alternate-form
+# rows move up by one. New checkpoints MUST persist ``schema_version: 3``.
+# Missing checkpoint schema metadata means schema 2; load those checkpoints
+# with BattleTensorizer(schema_version=2). Migrating schema-2 weights cannot
+# recover the formerly shared base/UNKNOWN embedding: create a fresh base row
+# and shift alternate-form rows explicitly instead of reusing the old indices.
+
 # Categorical IDs always reserve:
 #
 #   0 = NONE / padding / known absence
@@ -46,7 +64,9 @@ DEFAULT_VOCAB_GEN: Final = 4
 #
 NONE_ID: Final = 0
 UNKNOWN_ID: Final = 1
-REAL_ID_OFFSET: Final = 1  # raw SDK IDs start at 1; concrete token = raw + 1
+REAL_ID_OFFSET: Final = 1  # non-form SDK IDs start at 1; token = raw + 1
+FORM_BASE_ID: Final = 2
+FORM_ID_OFFSET: Final = 2  # schema 3: raw form 0..N -> token 2..N+2
 
 HISTORY_KIND_PAD: Final = 0
 HISTORY_KIND_MOVE: Final = 1
@@ -115,7 +135,22 @@ CANT_REASON_NAMES: Final = (
 CANT_REASON_IDS: Final = {
     name: i + 2 for i, name in enumerate(CANT_REASON_NAMES)
 }
-CANT_REASON_VOCAB_SIZE: Final = 2 + len(CANT_REASON_NAMES)
+LEGACY_CANT_REASON_VOCAB_SIZE: Final = 2 + len(CANT_REASON_NAMES)
+
+# Exact MoveEvent.failure_reason values emitted by the pinned SDK, followed by
+# a concrete fallback for a present but previously unseen failure string. The
+# fallback is deliberately distinct from UNKNOWN_ID=1 and absent=NONE_ID=0.
+MOVE_FAILURE_REASON_NAMES: Final = ("miss", "immune", "fail", "notarget")
+MOVE_FAILURE_REASON_IDS: Final = {
+    name: LEGACY_CANT_REASON_VOCAB_SIZE + i
+    for i, name in enumerate(MOVE_FAILURE_REASON_NAMES)
+}
+MOVE_FAILURE_REASON_OTHER: Final = LEGACY_CANT_REASON_VOCAB_SIZE + len(
+    MOVE_FAILURE_REASON_NAMES
+)
+HISTORY_REASON_VOCAB_SIZE: Final = MOVE_FAILURE_REASON_OTHER + 1
+# Backward-compatible public name used by the existing history encoder.
+CANT_REASON_VOCAB_SIZE: Final = HISTORY_REASON_VOCAB_SIZE
 
 
 # Pokémon numeric schema:
@@ -144,8 +179,23 @@ CANT_REASON_VOCAB_SIZE: Final = 2 + len(CANT_REASON_NAMES)
 # 21 special attack stat / 500
 # 22 special defense stat / 500
 # 23 speed stat / 500
-# 24 own exact stats known
-POKEMON_NUMERIC_DIM: Final = 25
+# 24 exact stats known
+# 25 confusion
+# 26 taunt
+# 27 encore
+# 28 substitute
+# 29 trapped
+# 30 partially trapped
+POKEMON_NUMERIC_DIM: Final = 31
+LEGACY_POKEMON_NUMERIC_DIM: Final = 25
+VOLATILE_NAMES: Final = (
+    "confusion",
+    "taunt",
+    "encore",
+    "substitute",
+    "trapped",
+    "partiallytrapped",
+)
 
 # Field numeric schema:
 #
@@ -159,8 +209,11 @@ POKEMON_NUMERIC_DIM: Final = 25
 #  7 opponent active slot known
 #  8..15  own side conditions
 # 16..23  opponent side conditions
-# 24..31  field conditions
-FIELD_NUMERIC_DIM: Final = 8 + 3 * len(SIDE_CONDITION_NAMES)
+# 24..31  field conditions (unused by the legacy side-condition vocabulary)
+# 32      Trick Room present
+FIELD_CONDITION_NAMES: Final = ("trickroom",)
+LEGACY_FIELD_NUMERIC_DIM: Final = 8 + 3 * len(SIDE_CONDITION_NAMES)
+FIELD_NUMERIC_DIM: Final = LEGACY_FIELD_NUMERIC_DIM + len(FIELD_CONDITION_NAMES)
 
 # Simplified history numeric schema:
 #
@@ -218,8 +271,84 @@ MOVE_CATEGORY_INDEX: Final = {
 }
 MOVE_CATEGORY_COUNT: Final = len(MOVE_CATEGORY_NAMES)
 
-# base power, accuracy, always-hits, priority
-MOVE_NUMERIC_DIM: Final = 4
+# 0 base power / 200
+# 1 accuracy / 100
+# 2 always-hits
+# 3 priority / 7
+# 4 current PP / 64
+# 5 current PP known
+# 6 max PP / 64
+# 7 max PP known
+# 8 move disabled
+# 9 disabled known
+MOVE_NUMERIC_DIM: Final = 10
+LEGACY_MOVE_NUMERIC_DIM: Final = 4
+MOVE_CURRENT_PP_INDEX: Final = 4
+MOVE_CURRENT_PP_KNOWN_INDEX: Final = 5
+MOVE_MAX_PP_INDEX: Final = 6
+MOVE_MAX_PP_KNOWN_INDEX: Final = 7
+MOVE_DISABLED_INDEX: Final = 8
+MOVE_DISABLED_KNOWN_INDEX: Final = 9
+
+
+def validate_tensor_schema_version(schema_version: int) -> int:
+    if type(schema_version) is not int or schema_version not in (
+        SUPPORTED_TENSOR_SCHEMA_VERSIONS
+    ):
+        supported = sorted(SUPPORTED_TENSOR_SCHEMA_VERSIONS)
+        raise ValueError(
+            f"Unsupported tensor schema_version={schema_version!r}; "
+            f"expected one of {supported}"
+        )
+    return schema_version
+
+
+def tensor_numeric_dims(
+    schema_version: int = DEFAULT_TENSOR_SCHEMA_VERSION,
+) -> tuple[int, int, int, int]:
+    """Return Pokémon, move, field, and history widths for one schema."""
+
+    validate_tensor_schema_version(schema_version)
+    if schema_version == LEGACY_TENSOR_SCHEMA_VERSION:
+        return (
+            LEGACY_POKEMON_NUMERIC_DIM,
+            LEGACY_MOVE_NUMERIC_DIM,
+            LEGACY_FIELD_NUMERIC_DIM,
+            HISTORY_NUMERIC_DIM,
+        )
+    return (
+        POKEMON_NUMERIC_DIM,
+        MOVE_NUMERIC_DIM,
+        FIELD_NUMERIC_DIM,
+        HISTORY_NUMERIC_DIM,
+    )
+
+
+def history_reason_vocab_size(
+    schema_version: int = DEFAULT_TENSOR_SCHEMA_VERSION,
+) -> int:
+    validate_tensor_schema_version(schema_version)
+    if schema_version == LEGACY_TENSOR_SCHEMA_VERSION:
+        return LEGACY_CANT_REASON_VOCAB_SIZE
+    return HISTORY_REASON_VOCAB_SIZE
+
+
+def checkpoint_tensor_schema_version(
+    metadata: Mapping[str, object] | None,
+) -> int:
+    """Resolve checkpoint metadata; pre-versioned checkpoints are schema 2."""
+
+    value = (
+        LEGACY_TENSOR_SCHEMA_VERSION
+        if metadata is None
+        else metadata.get("schema_version", LEGACY_TENSOR_SCHEMA_VERSION)
+    )
+    if type(value) is not int:
+        raise ValueError(
+            f"Checkpoint schema_version must be an integer, got {value!r}"
+        )
+    return validate_tensor_schema_version(value)
+
 
 ## Tensor containers
 
@@ -291,6 +420,12 @@ class BattleTensors:
     history_length: Tensor
 
     action_mask: Tensor
+
+    @property
+    def device(self) -> torch.device:
+        """The common observation device used by oracle construction."""
+
+        return self.base_species_ids.device
 
     def batched(self) -> BattleBatch:
         """Add a batch dimension of size one."""
@@ -595,6 +730,7 @@ class BattleTensorizer:
         *,
         max_history: int = DEFAULT_MAX_HISTORY,
         vocab_gen: int = DEFAULT_VOCAB_GEN,
+        schema_version: int = DEFAULT_TENSOR_SCHEMA_VERSION,
     ) -> None:
         if max_history <= 0:
             raise ValueError("max_history must be > 0")
@@ -604,24 +740,44 @@ class BattleTensorizer:
 
         self.max_history = max_history
         self.vocab_gen = vocab_gen
+        self.schema_version = validate_tensor_schema_version(schema_version)
+        (
+            self.pokemon_numeric_dim,
+            self.move_numeric_dim,
+            self.field_numeric_dim,
+            self.history_numeric_dim,
+        ) = tensor_numeric_dims(self.schema_version)
+        self.history_reason_vocab_size = history_reason_vocab_size(
+            self.schema_version
+        )
 
         limits = id_limits(vocab_gen)
 
-        # Concrete SDK IDs start at 1 and we add one offset because 0/1 are
-        # reserved for NONE and UNKNOWN.
+        # Non-form SDK IDs start at 1 and need one offset for 0=NONE/1=UNKNOWN.
+        # Schema 3 needs a second form offset for its distinct base-form token.
         self.species_vocab_size = limits.pokemon + 2
-        self.form_vocab_size = limits.form + 2
+        self.form_vocab_size = limits.form + (
+            2 if self.schema_version == LEGACY_TENSOR_SCHEMA_VERSION else 3
+        )
         self.move_vocab_size = limits.move + 2
         self.ability_vocab_size = limits.ability + 2
         self.item_vocab_size = limits.item + 2
         self._move_mechanics_cache: dict[
-            MoveMechanicsFeatures,
-            tuple[Tensor, Tensor, Tensor],
+            MoveMechanicsFeatures, tuple[Tensor, Tensor, Tensor]
         ] = {}
 
+    @property
+    def checkpoint_metadata(self) -> dict[str, int]:
+        """Schema fields required to reconstruct this tensor encoding."""
+
+        return {
+            "schema_version": self.schema_version,
+            "vocab_gen": self.vocab_gen,
+            "max_history": self.max_history,
+        }
+
     def _cached_move_mechanics(
-        self,
-        mechanics: MoveMechanicsFeatures,
+        self, mechanics: MoveMechanicsFeatures
     ) -> tuple[Tensor, Tensor, Tensor]:
         cached = self._move_mechanics_cache.get(mechanics)
 
@@ -629,12 +785,8 @@ class BattleTensorizer:
             return cached
 
         move_type = torch.zeros(TYPE_COUNT, dtype=torch.float32)
-        move_category = torch.zeros(
-            MOVE_CATEGORY_COUNT, dtype=torch.float32
-        )
-        move_numeric = torch.zeros(
-            MOVE_NUMERIC_DIM, dtype=torch.float32
-        )
+        move_category = torch.zeros(MOVE_CATEGORY_COUNT, dtype=torch.float32)
+        move_numeric = torch.zeros(self.move_numeric_dim, dtype=torch.float32)
 
         if mechanics.move_type is not None:
             type_index = TYPE_INDEX.get(mechanics.move_type)
@@ -643,39 +795,23 @@ class BattleTensorizer:
                 move_type[type_index] = 1.0
 
         if mechanics.category is not None:
-            category_index = MOVE_CATEGORY_INDEX.get(
-                mechanics.category
-            )
+            category_index = MOVE_CATEGORY_INDEX.get(mechanics.category)
 
             if category_index is not None:
                 move_category[category_index] = 1.0
 
         if mechanics.base_power is not None:
             move_numeric[0] = _clamp_float(
-                mechanics.base_power / 200.0,
-                0.0,
-                1.0,
+                mechanics.base_power / 200.0, 0.0, 1.0
             )
 
         if mechanics.accuracy is not None:
-            move_numeric[1] = _clamp_float(
-                mechanics.accuracy / 100.0,
-                0.0,
-                1.0,
-            )
+            move_numeric[1] = _clamp_float(mechanics.accuracy / 100.0, 0.0, 1.0)
 
         move_numeric[2] = float(mechanics.always_hits)
-        move_numeric[3] = _clamp_float(
-            mechanics.priority / 7.0,
-            -1.0,
-            1.0,
-        )
+        move_numeric[3] = _clamp_float(mechanics.priority / 7.0, -1.0, 1.0)
 
-        cached = (
-            move_type,
-            move_category,
-            move_numeric,
-        )
+        cached = (move_type, move_category, move_numeric)
 
         self._move_mechanics_cache[mechanics] = cached
 
@@ -720,8 +856,7 @@ class BattleTensorizer:
         self, features: BattleFeatures
     ) -> tuple[Tensor, Tensor, Tensor]:
         move_types = torch.zeros(
-            (POKEMON_SLOTS, MOVES_PER_POKEMON, TYPE_COUNT),
-            dtype=torch.float32,
+            (POKEMON_SLOTS, MOVES_PER_POKEMON, TYPE_COUNT), dtype=torch.float32
         )
 
         move_categories = torch.zeros(
@@ -730,21 +865,19 @@ class BattleTensorizer:
         )
 
         move_numeric = torch.zeros(
-            (POKEMON_SLOTS, MOVES_PER_POKEMON, MOVE_NUMERIC_DIM),
+            (POKEMON_SLOTS, MOVES_PER_POKEMON, self.move_numeric_dim),
             dtype=torch.float32,
         )
 
         def fill(
-            row: int,
-            move_slot: int,
-            mechanics: MoveMechanicsFeatures | None,
+            row: int, move_slot: int, mechanics: MoveMechanicsFeatures | None
         ) -> None:
             if mechanics is None:
                 return
 
             cached_type, cached_category, cached_numeric = (
-                    self._cached_move_mechanics(mechanics)
-                )
+                self._cached_move_mechanics(mechanics)
+            )
 
             move_types[row, move_slot].copy_(cached_type)
             move_categories[row, move_slot].copy_(cached_category)
@@ -755,9 +888,7 @@ class BattleTensorizer:
             if not pokemon.present:
                 continue
 
-            for move_slot, move in enumerate(
-                pokemon.moves[:MOVES_PER_POKEMON]
-            ):
+            for move_slot, move in enumerate(pokemon.moves[:MOVES_PER_POKEMON]):
                 if not move.present:
                     continue
 
@@ -776,13 +907,79 @@ class BattleTensorizer:
                 if not mechanics_knowledge.known:
                     continue
 
-                fill(
-                    row,
-                    move_slot,
-                    mechanics_knowledge.value,
-                )
+                fill(row, move_slot, mechanics_knowledge.value)
+
+        if self.schema_version == TENSOR_SCHEMA_VERSION:
+            self._fill_own_move_state(features, move_numeric)
 
         return move_types, move_categories, move_numeric
+
+    def _fill_own_move_state(
+        self, features: BattleFeatures, move_numeric: Tensor
+    ) -> None:
+        """Fill PP and disable state exposed by move/action features only.
+
+        With no active move request, disabled=False on an empty/default move
+        feature is not enough evidence to call every move enabled. If at least
+        one move action is present, however, the active Pokémon's omitted move
+        slots are known to be disabled, matching available_actions semantics.
+        """
+
+        move_actions = {
+            action.move.request_index: action.move
+            for action in features.available_actions
+            if not features.force_switch
+            and action.kind == "move"
+            and action.move is not None
+        }
+
+        for row, pokemon in enumerate(features.own_team):
+            if not pokemon.present:
+                continue
+
+            request_observed = pokemon.active and bool(move_actions)
+
+            for move_slot, move in enumerate(pokemon.moves[:MOVES_PER_POKEMON]):
+                if not move.present:
+                    continue
+
+                state = move_numeric[row, move_slot]
+                self._fill_pp_state(
+                    state, current_pp=move.current_pp, max_pp=move.max_pp
+                )
+
+                if move.disabled:
+                    state[MOVE_DISABLED_INDEX] = 1.0
+                    state[MOVE_DISABLED_KNOWN_INDEX] = 1.0
+
+                if not request_observed:
+                    continue
+
+                action_move = move_actions.get(move_slot)
+                state[MOVE_DISABLED_INDEX] = float(
+                    action_move is None or action_move.disabled
+                )
+                state[MOVE_DISABLED_KNOWN_INDEX] = 1.0
+
+                if action_move is not None:
+                    self._fill_pp_state(
+                        state,
+                        current_pp=action_move.current_pp,
+                        max_pp=action_move.max_pp,
+                    )
+
+    @staticmethod
+    def _fill_pp_state(
+        row: Tensor, *, current_pp: int | None, max_pp: int | None
+    ) -> None:
+        if current_pp is not None:
+            row[MOVE_CURRENT_PP_INDEX] = _clamp_float(
+                current_pp / 64.0, 0.0, 1.0
+            )
+            row[MOVE_CURRENT_PP_KNOWN_INDEX] = 1.0
+        if max_pp is not None:
+            row[MOVE_MAX_PP_INDEX] = _clamp_float(max_pp / 64.0, 0.0, 1.0)
+            row[MOVE_MAX_PP_KNOWN_INDEX] = 1.0
 
     def tensorize(
         self, features: BattleFeatures, *, device: DeviceLike | None = None
@@ -878,9 +1075,7 @@ class BattleTensorizer:
         base_species_ids = torch.zeros(TEAM_SIZE, dtype=torch.long)
         species_ids = torch.zeros(TEAM_SIZE, dtype=torch.long)
         form_ids = torch.zeros(TEAM_SIZE, dtype=torch.long)
-        move_ids = torch.zeros(
-            (TEAM_SIZE, MOVES_PER_POKEMON), dtype=torch.long
-        )
+        move_ids = torch.zeros((TEAM_SIZE, MOVES_PER_POKEMON), dtype=torch.long)
         item_ids = torch.zeros(TEAM_SIZE, dtype=torch.long)
         ability_ids = torch.zeros(TEAM_SIZE, dtype=torch.long)
         status_ids = torch.zeros(TEAM_SIZE, dtype=torch.long)
@@ -896,8 +1091,7 @@ class BattleTensorizer:
                     pokemon.item, gen=features.format.gen
                 )
                 ability_ids[row] = self._enemy_ability_token(
-                    pokemon.current_ability,
-                    gen=features.format.gen,
+                    pokemon.current_ability, gen=features.format.gen
                 )
                 status_ids[row] = NONE_ID
                 continue
@@ -911,17 +1105,14 @@ class BattleTensorizer:
             species_ids[row] = current_species
             form_ids[row] = current_form
 
-            for move_slot, move in enumerate(
-                pokemon.moves[:MOVES_PER_POKEMON]
-            ):
+            for move_slot, move in enumerate(pokemon.moves[:MOVES_PER_POKEMON]):
                 move_ids[row, move_slot] = self._knowledge_move_token(move)
 
             item_ids[row] = self._enemy_item_token(
                 pokemon.item, gen=features.format.gen
             )
             ability_ids[row] = self._enemy_ability_token(
-                pokemon.current_ability,
-                gen=features.format.gen,
+                pokemon.current_ability, gen=features.format.gen
             )
             status_ids[row] = self._status_token(pokemon.status.major)
 
@@ -939,7 +1130,7 @@ class BattleTensorizer:
         self, features: BattleFeatures
     ) -> tuple[Tensor, Tensor]:
         numeric = torch.zeros(
-            (TEAM_SIZE, POKEMON_NUMERIC_DIM), dtype=torch.float32
+            (TEAM_SIZE, self.pokemon_numeric_dim), dtype=torch.float32
         )
         mask = torch.zeros(TEAM_SIZE, dtype=torch.bool)
 
@@ -967,6 +1158,8 @@ class BattleTensorizer:
                 evasion_stage=pokemon.status.evasion_stage,
                 perish_count=pokemon.status.perish_count,
                 must_recharge=pokemon.status.must_recharge,
+                minor_statuses=pokemon.status.minor,
+                schema_version=self.schema_version,
             )
 
             if pokemon.stats is not None:
@@ -983,9 +1176,7 @@ class BattleTensorizer:
     def _tensorize_enemy_mechanics(
         self, features: BattleFeatures
     ) -> tuple[Tensor, Tensor]:
-        types = torch.zeros(
-            (TEAM_SIZE, TYPE_COUNT), dtype=torch.float32
-        )
+        types = torch.zeros((TEAM_SIZE, TYPE_COUNT), dtype=torch.float32)
         base_stats = torch.zeros(
             (TEAM_SIZE, BASE_STATS_DIM), dtype=torch.float32
         )
@@ -1019,15 +1210,14 @@ class BattleTensorizer:
         self, features: BattleFeatures
     ) -> tuple[Tensor, Tensor, Tensor]:
         move_types = torch.zeros(
-            (TEAM_SIZE, MOVES_PER_POKEMON, TYPE_COUNT),
-            dtype=torch.float32,
+            (TEAM_SIZE, MOVES_PER_POKEMON, TYPE_COUNT), dtype=torch.float32
         )
         move_categories = torch.zeros(
             (TEAM_SIZE, MOVES_PER_POKEMON, MOVE_CATEGORY_COUNT),
             dtype=torch.float32,
         )
         move_numeric = torch.zeros(
-            (TEAM_SIZE, MOVES_PER_POKEMON, MOVE_NUMERIC_DIM),
+            (TEAM_SIZE, MOVES_PER_POKEMON, self.move_numeric_dim),
             dtype=torch.float32,
         )
 
@@ -1057,9 +1247,7 @@ class BattleTensorizer:
         return move_types, move_categories, move_numeric
 
     def tensorize_oracle_from_public(
-        self,
-        features: BattleFeatures,
-        public: BattleTensors,
+        self, features: BattleFeatures, public: BattleTensors
     ) -> BattleTensors:
         """Tensorize privileged enemy information while reusing public tensors."""
 
@@ -1088,12 +1276,12 @@ class BattleTensorizer:
 
         categorical = self._tensorize_enemy_categoricals(features)
         enemy_numeric, enemy_mask = self._tensorize_enemy_numeric(features)
-        enemy_types, enemy_base_stats = self._tensorize_enemy_mechanics(features)
-        (
-            enemy_move_types,
-            enemy_move_categories,
-            enemy_move_numeric,
-        ) = self._tensorize_enemy_move_mechanics(features)
+        enemy_types, enemy_base_stats = self._tensorize_enemy_mechanics(
+            features
+        )
+        (enemy_move_types, enemy_move_categories, enemy_move_numeric) = (
+            self._tensorize_enemy_move_mechanics(features)
+        )
 
         base_species_ids = public.base_species_ids.clone()
         species_ids = public.species_ids.clone()
@@ -1112,25 +1300,30 @@ class BattleTensorizer:
         move_categories = public.move_categories.clone()
         move_numeric = public.move_numeric.clone()
 
-        base_species_ids[TEAM_SIZE:] = categorical["base_species_ids"]
-        species_ids[TEAM_SIZE:] = categorical["species_ids"]
-        form_ids[TEAM_SIZE:] = categorical["form_ids"]
-        move_ids[TEAM_SIZE:] = categorical["move_ids"]
-        item_ids[TEAM_SIZE:] = categorical["item_ids"]
-        ability_ids[TEAM_SIZE:] = categorical["ability_ids"]
-        status_ids[TEAM_SIZE:] = categorical["status_ids"]
+        def copy_enemy(destination: Tensor, source: Tensor) -> None:
+            destination[TEAM_SIZE:] = source.to(
+                device=destination.device, dtype=destination.dtype
+            )
 
-        pokemon_numeric[TEAM_SIZE:] = enemy_numeric
-        pokemon_mask[TEAM_SIZE:] = enemy_mask
-        pokemon_types[TEAM_SIZE:] = enemy_types
-        pokemon_base_stats[TEAM_SIZE:] = enemy_base_stats
+        copy_enemy(base_species_ids, categorical["base_species_ids"])
+        copy_enemy(species_ids, categorical["species_ids"])
+        copy_enemy(form_ids, categorical["form_ids"])
+        copy_enemy(move_ids, categorical["move_ids"])
+        copy_enemy(item_ids, categorical["item_ids"])
+        copy_enemy(ability_ids, categorical["ability_ids"])
+        copy_enemy(status_ids, categorical["status_ids"])
 
-        move_types[TEAM_SIZE:] = enemy_move_types
-        move_categories[TEAM_SIZE:] = enemy_move_categories
-        move_numeric[TEAM_SIZE:] = enemy_move_numeric
+        copy_enemy(pokemon_numeric, enemy_numeric)
+        copy_enemy(pokemon_mask, enemy_mask)
+        copy_enemy(pokemon_types, enemy_types)
+        copy_enemy(pokemon_base_stats, enemy_base_stats)
+
+        copy_enemy(move_types, enemy_move_types)
+        copy_enemy(move_categories, enemy_move_categories)
+        copy_enemy(move_numeric, enemy_move_numeric)
 
         # Oracle enemy_active_slot can differ from public knowledge.
-        field_numeric = self._tensorize_field(features)
+        field_numeric = self._tensorize_field(features, device=public.device)
 
         output = BattleTensors(
             base_species_ids=base_species_ids,
@@ -1147,10 +1340,8 @@ class BattleTensorizer:
             status_ids=status_ids,
             pokemon_numeric=pokemon_numeric,
             pokemon_mask=pokemon_mask,
-
             weather_id=public.weather_id,
             field_numeric=field_numeric,
-
             history_kind=public.history_kind,
             history_move=public.history_move,
             history_species=public.history_species,
@@ -1161,7 +1352,6 @@ class BattleTensorizer:
             history_numeric=public.history_numeric,
             history_mask=public.history_mask,
             history_length=public.history_length,
-
             action_mask=public.action_mask,
         )
 
@@ -1266,7 +1456,7 @@ class BattleTensorizer:
         self, features: BattleFeatures
     ) -> tuple[Tensor, Tensor]:
         numeric = torch.zeros(
-            (POKEMON_SLOTS, POKEMON_NUMERIC_DIM), dtype=torch.float32
+            (POKEMON_SLOTS, self.pokemon_numeric_dim), dtype=torch.float32
         )
         mask = torch.zeros(POKEMON_SLOTS, dtype=torch.bool)
 
@@ -1293,6 +1483,8 @@ class BattleTensorizer:
                 evasion_stage=pokemon.status.evasion_stage,
                 perish_count=pokemon.status.perish_count,
                 must_recharge=pokemon.status.must_recharge,
+                minor_statuses=pokemon.status.minor,
+                schema_version=self.schema_version,
             )
 
             if pokemon.stats is not None:
@@ -1329,6 +1521,8 @@ class BattleTensorizer:
                 evasion_stage=pokemon.status.evasion_stage,
                 perish_count=pokemon.status.perish_count,
                 must_recharge=pokemon.status.must_recharge,
+                minor_statuses=pokemon.status.minor,
+                schema_version=self.schema_version,
             )
 
             if pokemon.stats is not None:
@@ -1362,6 +1556,8 @@ class BattleTensorizer:
         evasion_stage: int,
         perish_count: int | None,
         must_recharge: bool,
+        minor_statuses: tuple[str, ...] = (),
+        schema_version: int = DEFAULT_TENSOR_SCHEMA_VERSION,
     ) -> None:
         row[0] = float(present)
         row[1] = float(active)
@@ -1392,10 +1588,23 @@ class BattleTensorizer:
 
         row[18] = float(must_recharge)
 
+        if schema_version == TENSOR_SCHEMA_VERSION:
+            minor = set(minor_statuses)
+            volatile_offset = LEGACY_POKEMON_NUMERIC_DIM
+            for index, name in enumerate(VOLATILE_NAMES, start=volatile_offset):
+                row[index] = float(name in minor)
+        # StatusFeatures exposes minor-status names, perish count, and recharge,
+        # but no minor/field-condition durations. Encoding invented turn counts
+        # would make identical observations depend on guessed SDK internals.
+
     ## Field
 
-    def _tensorize_field(self, features: BattleFeatures) -> Tensor:
-        field = torch.zeros(FIELD_NUMERIC_DIM, dtype=torch.float32)
+    def _tensorize_field(
+        self, features: BattleFeatures, *, device: DeviceLike | None = None
+    ) -> Tensor:
+        field = torch.zeros(
+            self.field_numeric_dim, dtype=torch.float32, device=device
+        )
 
         gen = features.format.gen
         assert gen is not None
@@ -1413,12 +1622,14 @@ class BattleTensorizer:
             field[6] = features.enemy_active_slot / 5.0
             field[7] = 1.0
 
-        own = self._side_condition_vector(features.field.own_side_conditions)
+        own = self._side_condition_vector(
+            features.field.own_side_conditions, device=field.device
+        )
         enemy = self._side_condition_vector(
-            features.field.enemy_side_conditions
+            features.field.enemy_side_conditions, device=field.device
         )
         global_conditions = self._side_condition_vector(
-            features.field.field_conditions
+            features.field.field_conditions, device=field.device
         )
 
         offset = 8
@@ -1430,13 +1641,25 @@ class BattleTensorizer:
         offset += width
         field[offset : offset + width] = global_conditions
 
+        if self.schema_version == TENSOR_SCHEMA_VERSION:
+            field[LEGACY_FIELD_NUMERIC_DIM] = float(
+                any(
+                    condition.name == "trickroom" and condition.value > 0
+                    for condition in features.field.field_conditions
+                )
+            )
+
         return field
 
     @staticmethod
     def _side_condition_vector(
         conditions: tuple[SideConditionFeatures, ...],
+        *,
+        device: DeviceLike | None = None,
     ) -> Tensor:
-        vector = torch.zeros(len(SIDE_CONDITION_NAMES), dtype=torch.float32)
+        vector = torch.zeros(
+            len(SIDE_CONDITION_NAMES), dtype=torch.float32, device=device
+        )
 
         for condition in conditions:
             index = SIDE_CONDITION_INDEX.get(condition.name)
@@ -1485,6 +1708,10 @@ class BattleTensorizer:
                 history_move[index] = self._move_token(entry.move)
                 history_actor[index] = self._ref_token(entry.actor)
                 history_target[index] = self._ref_token(entry.target)
+                if self.schema_version == TENSOR_SCHEMA_VERSION:
+                    history_reason[index] = self._move_failure_reason_token(
+                        entry.failure_reason
+                    )
 
                 if entry.success is not None:
                     history_numeric[index, 1] = float(entry.success)
@@ -1641,23 +1868,20 @@ class BattleTensorizer:
         if name is None or name == "":
             return NONE_ID, NONE_ID
 
-        try:
-            species, form = pokemon_id(name, self.vocab_gen)
-        except AssertionError, KeyError, TypeError, ValueError:
-            return UNKNOWN_ID, UNKNOWN_ID
-
-        return species + REAL_ID_OFFSET, form + REAL_ID_OFFSET
+        # DexDataError/VectorizationError are deliberately not converted to
+        # UNKNOWN: unknown observability and a broken vocabulary are different.
+        species, form = pokemon_id(name, self.vocab_gen)
+        form_offset = (
+            REAL_ID_OFFSET
+            if self.schema_version == LEGACY_TENSOR_SCHEMA_VERSION
+            else FORM_ID_OFFSET
+        )
+        return species + REAL_ID_OFFSET, form + form_offset
 
     def _move_token(self, name: str | None) -> int:
         if name is None or name == "":
             return NONE_ID
-
-        try:
-            raw = move_id(name, self.vocab_gen)
-        except AssertionError, KeyError, TypeError, ValueError:
-            return UNKNOWN_ID
-
-        return raw + REAL_ID_OFFSET
+        return move_id(name, self.vocab_gen) + REAL_ID_OFFSET
 
     def _item_token_known(self, name: str | None, *, gen: int | None) -> int:
         # Held items do not exist in Gen 1 battles.
@@ -1667,12 +1891,7 @@ class BattleTensorizer:
         if name is None or name == "":
             return NONE_ID
 
-        try:
-            raw = item_id(name, self.vocab_gen)
-        except AssertionError, KeyError, TypeError, ValueError:
-            return UNKNOWN_ID
-
-        return raw + REAL_ID_OFFSET
+        return item_id(name, self.vocab_gen) + REAL_ID_OFFSET
 
     def _ability_token_known(self, name: str | None, *, gen: int | None) -> int:
         # Abilities do not exist before Gen 3.
@@ -1682,12 +1901,7 @@ class BattleTensorizer:
         if name is None or name == "":
             return NONE_ID
 
-        try:
-            raw = ability_id(name, self.vocab_gen)
-        except AssertionError, KeyError, TypeError, ValueError:
-            return UNKNOWN_ID
-
-        return raw + REAL_ID_OFFSET
+        return ability_id(name, self.vocab_gen) + REAL_ID_OFFSET
 
     def _knowledge_move_token(self, value: Knowledge[str]) -> int:
         if not value.known:
@@ -1735,6 +1949,12 @@ class BattleTensorizer:
         return CANT_REASON_IDS.get(reason, UNKNOWN_ID)
 
     @staticmethod
+    def _move_failure_reason_token(reason: str | None) -> int:
+        if reason is None:
+            return NONE_ID
+        return MOVE_FAILURE_REASON_IDS.get(reason, MOVE_FAILURE_REASON_OTHER)
+
+    @staticmethod
     def _ref_token(ref: PokemonRefFeatures | None) -> int:
         if ref is None:
             return HISTORY_REF_NONE
@@ -1774,15 +1994,15 @@ class BattleTensorizer:
             "move_numeric": (
                 POKEMON_SLOTS,
                 MOVES_PER_POKEMON,
-                MOVE_NUMERIC_DIM,
+                self.move_numeric_dim,
             ),
             "item_ids": (POKEMON_SLOTS,),
             "ability_ids": (POKEMON_SLOTS,),
             "status_ids": (POKEMON_SLOTS,),
-            "pokemon_numeric": (POKEMON_SLOTS, POKEMON_NUMERIC_DIM),
+            "pokemon_numeric": (POKEMON_SLOTS, self.pokemon_numeric_dim),
             "pokemon_mask": (POKEMON_SLOTS,),
             "weather_id": (),
-            "field_numeric": (FIELD_NUMERIC_DIM,),
+            "field_numeric": (self.field_numeric_dim,),
             "history_kind": (self.max_history,),
             "history_move": (self.max_history,),
             "history_species": (self.max_history,),
@@ -1927,7 +2147,6 @@ def _normalize_stat(value: int | None) -> float:
 
 def _clamp_float(value: float, minimum: float, maximum: float) -> float:
     return max(minimum, min(maximum, float(value)))
-
 
 
 __all__ = [

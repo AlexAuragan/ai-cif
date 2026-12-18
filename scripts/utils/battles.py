@@ -1,9 +1,16 @@
 import asyncio
+import random
 import traceback
+from typing import override
 
+import torch
 from showdown_sdk.classes.client import Client
+from showdown_sdk.classes.combat_handler import AsyncRandomMoveCombatHandler
 from showdown_sdk.classes.dt import BattleResult
+from showdown_sdk.exceptions import CombatHandlerError
+from showdown_sdk.features.oracle import oracle_battle_to_features
 from showdown_sdk.models.sdk import (
+    BattleState,
     SampleTeamGenerator,
     TeamSet,
     print_reproduction_teams,
@@ -11,6 +18,156 @@ from showdown_sdk.models.sdk import (
 from showdown_sdk.models.sdk.team_generators.team_generator import (
     BaseTeamGenerator,
 )
+
+from ai_cif.inference.combat_handler import Action, AsyncInferenceFn
+from ai_cif.training.combat_handler import (
+    AsyncSemiRandomCombatHandler,
+    AsyncTrainingCombatHandler,
+)
+from ai_cif.training.trajectory import Decision
+from ai_cif.vectorization.tensorizer import BattleTensorizer
+from scripts.utils.multithreading import lane_seed
+
+
+class SeededAsyncTrainingCombatHandler(AsyncTrainingCombatHandler):
+    """Training policy with a lane-owned RNG instead of global Torch RNG."""
+
+    def __init__(
+        self,
+        *,
+        tensorizer: BattleTensorizer,
+        infer: AsyncInferenceFn,
+        seed: int,
+    ) -> None:
+        super().__init__(tensorizer=tensorizer, infer=infer)
+        self._rng = torch.Generator(device="cpu").manual_seed(seed)
+
+    @override
+    async def async_select_top_actions(
+        self, battle_state: BattleState
+    ) -> list[Action]:
+        features, tensors, logits, value = await self._infer(battle_state)
+
+        oracle_tensors = None
+        if battle_state.custom_showdown_battlestate is not None:
+            oracle_features = oracle_battle_to_features(
+                battle_state, public=features
+            )
+            oracle_tensors = self.tensorizer.tensorize_oracle_from_public(
+                oracle_features, tensors
+            )
+
+        legal_indices = torch.where(tensors.action_mask)[0]
+        if legal_indices.numel() == 0:
+            raise RuntimeError("Model received a state with no legal actions")
+
+        legal_logits = logits[legal_indices]
+        distribution = torch.distributions.Categorical(logits=legal_logits)
+        # Categorical.sample has no generator argument. Multinomial over its
+        # normalized probabilities is equivalent and keeps this lane's stream
+        # independent from every other async task in the process.
+        sampled_position = torch.multinomial(
+            distribution.probs, 1, generator=self._rng
+        )[0]
+        sampled_index = legal_indices[sampled_position]
+        log_prob = distribution.log_prob(sampled_position)
+        action_index = int(sampled_index.item())
+
+        self.trajectory.decisions.append(
+            Decision(
+                observation=tensors,
+                action=action_index,
+                log_prob=float(log_prob.item()),
+                value=value,
+                oracle_observation=oracle_tensors,
+            )
+        )
+
+        remaining_indices = legal_indices[legal_indices != sampled_index]
+        if remaining_indices.numel() > 0:
+            remaining_scores = logits[remaining_indices]
+            order = torch.argsort(remaining_scores, descending=True)
+            remaining_indices = remaining_indices[order]
+
+        ranked_indices = [
+            action_index,
+            *[int(index.item()) for index in remaining_indices],
+        ]
+        return [self._decode_action(index) for index in ranked_indices]
+
+
+class _SeededRandomMoveCombatHandler(AsyncRandomMoveCombatHandler):
+    """SDK random policy using only the supplied lane-local Python RNG."""
+
+    def __init__(self, rng: random.Random) -> None:
+        super().__init__()
+        self._rng = rng
+
+    @override
+    def select_top_actions(self, battle_state: BattleState) -> list[Action]:
+        team = battle_state.team
+        switch_candidates = [
+            pokemon
+            for pokemon in team
+            if pokemon.curr_hp > 0 and pokemon.id != battle_state.curr_pokemon
+        ]
+        if battle_state.force_switch and not switch_candidates:
+            raise CombatHandlerError(
+                f"No switch targets available for team: {team!r}"
+            )
+
+        switches = [
+            (
+                "switch",
+                next(
+                    index
+                    for index, pokemon in enumerate(team, start=1)
+                    if pokemon is chosen
+                ),
+            )
+            for chosen in switch_candidates
+        ]
+        self._rng.shuffle(switches)
+        if battle_state.force_switch:
+            return switches
+
+        moves = battle_state.available_moves
+        usable = [move for move in moves if not move.disabled]
+        if not usable:
+            raise CombatHandlerError(f"No usable moves available: {moves!r}")
+        move_actions = [
+            (
+                "move",
+                next(
+                    index
+                    for index, move in enumerate(moves, start=1)
+                    if move is chosen
+                ),
+            )
+            for chosen in usable
+        ]
+        self._rng.shuffle(move_actions)
+
+        if self._rng.random() <= self.switch_chance and switches:
+            return switches + move_actions
+        return move_actions + switches
+
+
+class SeededAsyncSemiRandomCombatHandler(AsyncSemiRandomCombatHandler):
+    """Semi-random policy whose branch and action draws belong to one lane."""
+
+    def __init__(self, *, random_share: float, seed: int) -> None:
+        super().__init__(random_share=random_share)
+        self._rng = random.Random(seed)
+        self.random_ch = _SeededRandomMoveCombatHandler(self._rng)
+
+    @override
+    async def async_select_top_actions(
+        self, battle_state: BattleState
+    ) -> list[Action]:
+        if self._rng.random() >= self.random_share:
+            return await self.simple_ch.async_select_top_actions(battle_state)
+        return await self.random_ch.async_select_top_actions(battle_state)
 
 
 def outcome_for(result: BattleResult, username: str) -> float:
@@ -131,8 +288,23 @@ async def run_battle(
 def team_generators(
     *, fmt: str, team_seed: int, phase_id: int, slot_index: int
 ) -> tuple[SampleTeamGenerator | None, SampleTeamGenerator | None]:
+    """Create deterministic generators where the format supports them.
+
+    Random Battle teams are generated by the Showdown server, so local RNG
+    seeding cannot reproduce their team selection. Other formats get distinct
+    lane-owned streams that do not depend on async task scheduling.
+    """
     if "randombattle" in fmt:
         return None, None
 
-    seed = team_seed + phase_id * 100_000 + slot_index * 2
-    return SampleTeamGenerator(seed), SampleTeamGenerator(seed + 1)
+    seed = lane_seed(
+        run_seed=team_seed, phase_id=phase_id, slot_index=slot_index
+    )
+    generators = (SampleTeamGenerator(seed), SampleTeamGenerator(seed + 1))
+    for generator, side_seed in zip(generators, (seed, seed + 1), strict=True):
+        # The currently pinned SDK accepts a constructor seed but leaves its
+        # internal RNG unseeded. Set it explicitly; this is once per lane, not
+        # per battle or decision, and also works with SDK versions that honor
+        # the constructor argument.
+        generator._random.seed(side_seed)
+    return generators
