@@ -654,6 +654,29 @@ def _create_random_checkpoint(path: Path) -> None:
     )
 
 
+def _preflight_local_engine() -> None:
+    try:
+        from showdown_sdk.local_simulator.runner import NODE_DIRECTORY
+    except ImportError as exc:  # pragma: no cover - environment failure
+        raise SystemExit(
+            "The local battle backend requires showdown_sdk.local_simulator. "
+            "Sync the environment with the matching extra (for example "
+            f"`uv sync --extra rocm`). Import error: {exc}"
+        )
+    if shutil.which("node") is None:
+        raise SystemExit(
+            "The local battle backend requires Node.js 22.18+ and npm on "
+            "PATH. Install Node.js, then install the SDK engine."
+        )
+    node_dir = Path(NODE_DIRECTORY)
+    if not (node_dir / "node_modules" / "pokemon-showdown").is_dir():
+        raise SystemExit(
+            "The local SDK engine is not installed. From the repository root "
+            "run:\n"
+            f"  npm --prefix {shlex.quote(str(node_dir))} ci --omit=optional"
+        )
+
+
 def _preflight(args: argparse.Namespace, output_dir: Path) -> tuple[Path, bool]:
     try:
         import torch
@@ -665,6 +688,8 @@ def _preflight(args: argparse.Namespace, output_dir: Path) -> tuple[Path, bool]:
             "torch.cuda.is_available() is False. Run this benchmark on the "
             "training machine with the ROCm/CUDA build."
         )
+    if args.backend == "local":
+        _preflight_local_engine()
     if args.initial_weights is not None:
         path = root_path(args.initial_weights)
         if not path.is_file():
@@ -761,6 +786,9 @@ def _run_trial(
             timed_out = True
             _terminate_process_group(process)
             returncode = process.returncode
+        except KeyboardInterrupt:
+            _terminate_process_group(process)
+            raise
     return returncode, time.perf_counter() - start, timed_out
 
 
@@ -1045,7 +1073,9 @@ def main() -> None:
                     f"wall={row['wall_seconds']}s"
                 )
             else:
-                print(f"    {status}: {row['error'][:300]}")
+                print(f"    {status}: full log at {log_path}")
+                if log_text:
+                    print(log_text.rstrip())
             if not args.keep_checkpoints:
                 shutil.rmtree(trial_dir, ignore_errors=True)
 
