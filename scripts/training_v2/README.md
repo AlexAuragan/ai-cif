@@ -151,6 +151,50 @@ expected to produce a strong policy or useful performance estimates.
 Install the local SDK engine first, then wait for each command to finish successfully before
 starting the next. For stages 3–5, verify the accelerator check first.
 
+### 00 — Benchmark a few stage-4 training iterations
+
+```bash
+uv run --no-sync scripts/training_v2/00_benchmark.py \
+  --trials 20 \
+  --iterations 2 \
+  --objective battles_per_second
+```
+
+This runs the real stage-4 adapter with population size 2 and a bounded number
+of PPO updates per member (default 2), parses the per-iteration timings the
+trainer prints, and appends one row per configuration to
+`benchmarks/bench_<timestamp>/trials.csv`. The same directory receives per-trial
+logs, `summary.txt`, `search_space.json` and `run_info.json`. Trials run
+sequentially, one at a time, so timings are not contaminated by contention.
+
+By default a deterministic random search samples the built-in search space
+(`running.workers`, `running.threads`, `running.battle_lanes`,
+`running.gpu_batch_size`, `running.gpu_batch_wait_ms`,
+`training.rollout_battles`, `ppo.epochs`, `ppo.minibatch_size`). Use `--fixed
+KEY=VALUE` to pin parameters (for example `--fixed ppo.epochs=4
+--fixed ppo.minibatch_size=1024`), or `--search-space path.json` to supply a
+different space. When a configuration looks good, refine around its best rows:
+
+```bash
+uv run --no-sync scripts/training_v2/00_benchmark.py \
+  --refine-from benchmarks/bench_<timestamp>/trials.csv \
+  --trials 20 \
+  --refine-top 5 \
+  --refine-jitter 0.3
+```
+
+The objective defaults to `battles_per_second` (higher is better);
+`rollout_battles_per_second` and `median_step_seconds` (lower is better) are
+also available. The first timed update per member is excluded from the timing
+aggregates when a later update exists, because it includes worker/engine
+warm-up. Timings come from the trainer's one-decimal-second printout.
+
+If `checkpoints/critic-warmup/critic.pt` does not exist, the benchmark creates
+a random V2 checkpoint in its output directory so it can run before stages
+01–03. Absolute battle timings depend somewhat on the policy, so pass
+`--initial-weights <best.pt>` to measure the real checkpoint. This stage needs
+a CUDA/ROCm PyTorch device and the local SDK engine like stages 03–05.
+
 ### 01 — Generate a tiny complete dataset
 
 ```bash

@@ -14,6 +14,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_DIR = ROOT / "scripts" / "training_v2"
 SCRIPT_NAMES = (
+    "00_benchmark.py",
     "01_generate_data.py",
     "02_train_behavior_cloning.py",
     "03_warm_oracle_critic.py",
@@ -181,6 +182,97 @@ class TrainingV2ScriptTests(unittest.TestCase):
                 observed["names"],
                 ["001/iteration_01001.pt", "002/iteration_01001.pt"],
             )
+
+    def test_benchmark_builds_bounded_stage4_command(self) -> None:
+        script = load_script("00_benchmark.py")
+        config = {
+            "running.workers": 6,
+            "running.threads": 2,
+            "running.battle_lanes": 3,
+            "running.gpu_batch_size": 64,
+            "running.gpu_batch_wait_ms": 0.5,
+            "training.rollout_battles": 64,
+            "ppo.epochs": 2,
+            "ppo.minibatch_size": 128,
+        }
+        command = script._build_stage4_command(
+            config,
+            prefix="bench-0001",
+            checkpoint_dir=Path("/tmp/checkpoints"),
+            initial_weights=Path("/tmp/initial.pt"),
+            iterations=3,
+            backend="local",
+            url=None,
+        )
+        self.assertTrue(command[1].endswith("04_train_population.py"))
+        self.assertEqual(command[command.index("--population-size") + 1], "2")
+        self.assertEqual(command[command.index("--steps-per-round") + 1], "3")
+        self.assertEqual(command[command.index("--last-step") + 1], "1003")
+        self.assertIn("--no-wandb", command)
+        self.assertIn("rollout_battles=64", command)
+        self.assertIn("epochs=2", command)
+        self.assertIn("workers=6", command)
+        self.assertIn("checkpoint_dir=/tmp/checkpoints", command)
+
+    def test_benchmark_parses_iteration_timings(self) -> None:
+        script = load_script("00_benchmark.py")
+        text = (
+            "model=01 population_step=1001 ppo_updates=1 "
+            "round_opponents=1000 time=5.0s (rollout=4.5s, ppo=0.4s, "
+            "overhead=0.1s)\n"
+            "model=01 population_step=1002 ppo_updates=2 "
+            "round_opponents=1000 time=2.0s (rollout=1.5s, ppo=0.4s, "
+            "overhead=0.1s)\n"
+            "model=02 population_step=1001 ppo_updates=1 "
+            "round_opponents=1000 time=4.0s (rollout=3.5s, ppo=0.4s, "
+            "overhead=0.1s)\n"
+            "model=02 population_step=1002 ppo_updates=2 "
+            "round_opponents=1000 time=2.2s (rollout=1.7s, ppo=0.4s, "
+            "overhead=0.1s)\n"
+        )
+        iterations = script._parse_iterations(text)
+        self.assertEqual(len(iterations), 4)
+        steady = script._steady_iterations(iterations)
+        self.assertEqual([int(item["step"]) for item in steady], [1002, 1002])
+        metrics = script._metrics(iterations, steady, 64)
+        self.assertEqual(metrics["iteration_count"], 4)
+        self.assertEqual(metrics["steady_iteration_count"], 2)
+        self.assertAlmostEqual(metrics["median_step_seconds"], 2.1)
+        self.assertAlmostEqual(
+            metrics["battles_per_second"], 64 / 2.1, places=3
+        )
+
+    def test_benchmark_refine_samples_near_best(self) -> None:
+        script = load_script("00_benchmark.py")
+        space = {
+            "running.workers": {"type": "int", "min": 2, "max": 20},
+            "running.threads": {"type": "int", "min": 1, "max": 4},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "trials.csv"
+            path.write_text(
+                "trial,status,battles_per_second,median_step_seconds,"
+                "running.workers,running.threads\n"
+                "1,success,30.0,2.1,8,2\n"
+                "2,failed,,,4,1\n",
+                encoding="utf-8",
+            )
+            args = SimpleNamespace(
+                trials=10,
+                seed=7,
+                refine_from=path,
+                objective="battles_per_second",
+                refine_top=1,
+                refine_jitter=0.3,
+            )
+            configs = script._generate_configs(
+                args, space, {}, ["running.workers", "running.threads"]
+            )
+        self.assertEqual(len(configs), 10)
+        self.assertEqual(len({str(item) for item in configs}), 10)
+        for config in configs:
+            self.assertTrue(6 <= config["running.workers"] <= 10)
+            self.assertTrue(1 <= config["running.threads"] <= 4)
 
     def test_setuptools_discovers_nested_packages(self) -> None:
         from setuptools import find_namespace_packages
