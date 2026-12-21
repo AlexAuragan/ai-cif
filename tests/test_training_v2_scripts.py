@@ -143,6 +143,7 @@ class TrainingV2ScriptTests(unittest.TestCase):
                 models_dir=None,
                 scores=root / "scores.csv",
                 url=None,
+                backend="local",
                 fmt="gen4randombattle",
                 battles=1,
                 workers=1,
@@ -155,6 +156,9 @@ class TrainingV2ScriptTests(unittest.TestCase):
             observed = {}
 
             def inspect_command(command, **_kwargs):
+                self.assertEqual(
+                    command[:3], [sys.executable, "-m", "scripts.eval_gpu"]
+                )
                 models_dir = Path(command[command.index("--models-dir") + 1])
                 observed["names"] = sorted(
                     path.relative_to(models_dir).as_posix()
@@ -163,6 +167,7 @@ class TrainingV2ScriptTests(unittest.TestCase):
                 return SimpleNamespace(returncode=0)
 
             with (
+                patch.dict(script.os.environ),
                 patch.object(script, "parse_args", return_value=args),
                 patch.object(script.os, "chdir"),
                 patch.object(

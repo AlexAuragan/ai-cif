@@ -30,7 +30,7 @@ def parse_args() -> argparse.Namespace:
         description=(
             "Delegate to scripts.eval_gpu.py. Select explicit .pt checkpoints "
             "or a prepared directory. Neural evaluation requires CUDA/ROCm "
-            "and a running Showdown server; no server is started here."
+            "and a compatible battle backend."
         )
     )
     source = parser.add_mutually_exclusive_group(required=True)
@@ -60,7 +60,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gpu-batch-size", type=positive_int, default=32)
     parser.add_argument("--gpu-batch-wait-ms", type=float, default=0.5)
     parser.add_argument("--team-seed", type=int, default=42)
+    parser.add_argument(
+        "--backend",
+        choices=("local", "websocket"),
+        default="local",
+        help="Battle backend (default: local)",
+    )
     args = parser.parse_args()
+    if args.url is not None and args.backend != "websocket":
+        parser.error("--url requires --backend websocket")
     if args.gpu_batch_wait_ms < 0:
         parser.error("--gpu-batch-wait-ms must be >= 0")
     if args.checkpoint:
@@ -77,7 +85,8 @@ def parse_args() -> argparse.Namespace:
 def command(args: argparse.Namespace, models_dir: Path) -> list[str]:
     result = [
         sys.executable,
-        str(ROOT / "scripts/eval_gpu.py"),
+        "-m",
+        "scripts.eval_gpu",
         "--models-dir",
         str(models_dir),
         "--scores",
@@ -106,6 +115,7 @@ def command(args: argparse.Namespace, models_dir: Path) -> list[str]:
 
 def main() -> None:
     args = parse_args()
+    os.environ["AI_CIF_BATTLE_BACKEND"] = args.backend
     os.chdir(ROOT)
 
     if args.models_dir is not None:
