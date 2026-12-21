@@ -45,9 +45,9 @@ command construction is involved.
    `--set-ppo public_value_coef=...`.
 7. **Reproducibility with honest limits:** the existing code seeds workers and
    phases, uses team seeds, and saves/restores RNG state where implemented. A
-   live server, asynchronous battle completion, retries, and hardware kernels
+   external server (in WebSocket mode), asynchronous battle completion, retries, and hardware kernels
    still prevent a promise of bit-identical runs. Record the full command,
-   seed, dependency lock, source revision, and server revision. Always reuse
+   seed, dependency lock, source revision, backend, and engine/server revision. Always reuse
    the same settings and prefix for a resume.
 
 ## Prerequisites
@@ -104,28 +104,43 @@ ARM64. That does **not** establish ROCm or CUDA support on ARM, and stages 3–5
 still enforce their accelerator requirement. No ARM-specific server or GPU
 setup is supplied by this repository.
 
-### External Pokémon Showdown server
+### Battle backend
 
-A running, protocol-compatible **external Pokémon Showdown server is required
-before stages 01, 03, 04, and 05**. None is bundled or launched here. The usual
-endpoint is:
+Training V2 stages 01, 03, 04 and 05 default to **local simulation** using
+the upstream battle engine bundled as a pinned npm dependency by Showdown-SDK.
+After syncing the Python environment, install Node.js 22.18+ and npm, then run
+once (repeat after an SDK engine upgrade):
 
-```text
-ws://127.0.0.1:8000/showdown/websocket
+```bash
+uv run --no-sync python -c "from showdown_sdk.local_simulator.runner import NODE_DIRECTORY; print(NODE_DIRECTORY)"
+npm --prefix "$(uv run --no-sync python -c 'from showdown_sdk.local_simulator.runner import NODE_DIRECTORY; print(NODE_DIRECTORY)')" ci --omit=optional
 ```
 
-Set `--url`, or set `DEFAULT_WEBSOCKET_URL` in the environment or the root
-`.env` file where supported. The server must permit the bot logins, challenges,
-formats, and concurrency used by these jobs. All training examples use
-`gen4randombattle`; stage 1's existing BC collector explicitly requires that
-format. Stage 5 may evaluate another format only when its checkpoints and
-configuration are compatible.
+No external server, unlocked fork, account or WebSocket is required for local
+training. Each data-collection process retains one Node worker across its
+shards; each rollout/evaluation worker shares one Node engine across its active
+lanes. The Python inference broker, action handlers, tensorizer and reward
+calculation are unchanged. Stage 1 remains configured for `gen4randombattle`.
 
-Stages 3 and 4 request privileged state with `SHOWDOWN_USE_REQUEST_STATE`.
-Your server/SDK combination must actually provide oracle/request-state data.
-Stage 3 fails if collected rollouts contain no oracle observations. Do not
-mistake a successful websocket connection for proof of oracle support. Server
-installation and launch commands are outside this repository.
+For the old server-backed behavior, pass `--backend websocket` to any
+battle-running V2 stage; optionally also set `--url` (stage 4 uses
+`--set-running url=...`) or `DEFAULT_WEBSOCKET_URL`. Existing direct/legacy
+scripts retain their WebSocket default unless `AI_CIF_BATTLE_BACKEND=local`
+is explicitly set for the migrated population/evaluation scripts.
+
+Stages 3 and 4 need privileged oracle observations. Locally, only the learner
+receives oracle state; opponents and evaluation receive public observations.
+For WebSocket mode, use a server that implements oracle/request-state delivery.
+Stage 3 fails if collected rollouts contain no oracle observations.
+
+Use distinct dataset directories, population prefixes and result CSVs for the
+two backends. Manifests and backend marker files reject incompatible resumes;
+complete old datasets and model checkpoints are still valid for offline
+training and as initial weights. Leave the marker files alongside outputs.
+Local engine seeding removes server-side random team/turn randomness, but
+asynchronous inference and GPU kernels can still prevent bit-identical runs.
+Choose worker counts according to available CPU and RAM; a Node process adds
+memory overhead per worker, so benchmark before scaling to the defaults.
 
 ## Start with a small validation
 
@@ -133,14 +148,13 @@ The examples below use separate `*-smoke` paths so they do not mix with a full
 run. They exercise plumbing and checkpoint compatibility; they are **not**
 expected to produce a strong policy or useful performance estimates.
 
-Start the server first, then wait for each command to finish successfully before
+Install the local SDK engine first, then wait for each command to finish successfully before
 starting the next. For stages 3–5, verify the accelerator check first.
 
 ### 01 — Generate a tiny complete dataset
 
 ```bash
 uv run --no-sync scripts/training_v2/01_generate_data.py \
-  --url ws://127.0.0.1:8000/showdown/websocket \
   --data-dir data/bc-smoke \
   --train-battles-per-share 1 \
   --validation-battles-per-share 1 \
@@ -158,7 +172,7 @@ data/bc-smoke/train_*.pt
 data/bc-smoke/validation_*.pt
 ```
 
-**Prerequisite:** compatible external server. **Resume:** rerun the identical
+**Prerequisite:** installed local SDK engine (or a compatible server in WebSocket mode). **Resume:** rerun the identical
 command. Completed manifest shards are skipped, completed orphan shards are
 recovered, and incomplete work is retried. Keep all count/path/seed options
 unchanged; an incompatible existing manifest is rejected, so use a new data
@@ -222,7 +236,7 @@ uv run --no-sync scripts/training_v2/03_warm_oracle_critic.py \
 ```
 
 **Prerequisites:** stage-2 `best.pt` (or another compatible V2 actor), a
-CUDA/ROCm device, and an oracle-capable server. The default input is
+CUDA/ROCm device, and an oracle-capable battle backend. The default input is
 `checkpoints/bc-semi-random-gen4/best.pt`; the default output is
 `checkpoints/critic-warmup/critic.pt`. Unlike the upstream default, this adapter
 refuses to use the same file for input and output.
@@ -262,7 +276,7 @@ plumbing check. The normal upstream target is step 10,000, with four members,
 control this population loop; `--last-step` is the explicit stopping boundary.
 
 **Prerequisites:** the same warmed checkpoint for every member, accelerator,
-and oracle-capable server. The prefix must be one filename, not a relative or
+and oracle-capable battle backend. The prefix must be one filename, not a relative or
 absolute path. Use a fresh prefix for any change to population size, round
 timeline, initial weights, checkpoint directory, or other run-defining
 settings.
@@ -316,7 +330,7 @@ uv run --no-sync scripts/training_v2/05_evaluate_population.py \
 ```
 
 **Prerequisites:** existing selected checkpoints, compatible accelerator and
-server. Outputs are appended/updated in the chosen CSV after every completed
+battle backend. Outputs are appended/updated in the chosen CSV after every completed
 matchup. Prefer completed round checkpoints over a changing `latest.pt` when
 publishing or comparing results.
 
@@ -385,6 +399,13 @@ These checks do not connect to Showdown and do not run training:
 uv run --no-sync python -m unittest tests.test_training_v2_scripts
 uv run --no-sync python -m compileall -q scripts/training_v2
 uv run --no-sync ruff check scripts/training_v2 tests/test_training_v2_scripts.py
+```
+
+After installing the SDK's Node dependencies as above, also run the complete
+regression suite (including live local-engine integration tests):
+
+```bash
+uv run --no-sync python -m unittest discover -s tests
 ```
 
 The unit tests compile each wrapper, run every `--help`, exercise BC option

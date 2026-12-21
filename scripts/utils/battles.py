@@ -1,14 +1,19 @@
 import asyncio
 import random
 import traceback
-from typing import override
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Self, override
 
 import torch
+from showdown_sdk import LogManager
 from showdown_sdk.classes.client import Client
 from showdown_sdk.classes.combat_handler import AsyncRandomMoveCombatHandler
+from showdown_sdk.classes.combat_handler.base_handler import BaseCombatHandler
 from showdown_sdk.classes.dt import BattleResult
 from showdown_sdk.exceptions import CombatHandlerError
 from showdown_sdk.features.oracle import oracle_battle_to_features
+from showdown_sdk.local_simulator import LocalSimulator
 from showdown_sdk.models.sdk import (
     BattleState,
     SampleTeamGenerator,
@@ -26,6 +31,7 @@ from ai_cif.training.combat_handler import (
 )
 from ai_cif.training.trajectory import Decision
 from ai_cif.vectorization.tensorizer import BattleTensorizer
+from scripts.utils.battle_backend import battle_backend
 from scripts.utils.multithreading import lane_seed
 
 
@@ -308,3 +314,138 @@ def team_generators(
         # the constructor argument.
         generator._random.seed(side_seed)
     return generators
+
+
+@asynccontextmanager
+async def worker_simulator(
+    max_concurrency: int,
+) -> AsyncIterator[LocalSimulator | None]:
+    """Share one persistent Node engine across a worker's independent lanes."""
+    if battle_backend() == "websocket":
+        yield None
+    else:
+        async with LocalSimulator(max_concurrency=max_concurrency) as simulator:
+            yield simulator
+
+
+class BattlePair:
+    """Two seats in a worker's backend, without emulating WebSocket clients."""
+
+    def __init__(
+        self,
+        *,
+        simulator: LocalSimulator | None,
+        url: str,
+        names: tuple[str, str],
+        request_state: tuple[bool, bool],
+        seed: int,
+    ) -> None:
+        self.simulator = simulator
+        self.request_state = request_state
+        self.seed = seed
+        self.index = 0
+        self.names = ("p1", "p2") if simulator is not None else names
+        self.clients = (
+            None
+            if simulator is not None
+            else (
+                Client(url, request_state=request_state[0]),
+                Client(url, request_state=request_state[1]),
+            )
+        )
+        self.logger = LogManager()
+        self.logger.disable()
+        if self.clients is not None:
+            for client in self.clients:
+                client.log_manager.disable()
+
+    async def __aenter__(self) -> Self:
+        if self.clients is not None:
+            try:
+                await asyncio.gather(
+                    *(client.connect() for client in self.clients)
+                )
+                await asyncio.gather(
+                    *(
+                        client.login(name)
+                        for client, name in zip(
+                            self.clients, self.names, strict=True
+                        )
+                    )
+                )
+                first, second = (
+                    self.clients[0].username,
+                    self.clients[1].username,
+                )
+                if first is None or second is None:
+                    raise RuntimeError("Client login failed")
+                self.names = first, second
+            except BaseException:
+                await self.__aexit__()
+                raise
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        if self.clients is not None:
+            await asyncio.gather(
+                *(client.close() for client in self.clients),
+                return_exceptions=True,
+            )
+
+    async def reconnect(self) -> None:
+        if self.clients is None:
+            raise RuntimeError("Cannot reconnect a local simulator")
+        await self.__aexit__()
+        await asyncio.gather(
+            *(client.ensure_connected() for client in self.clients)
+        )
+
+    async def run(
+        self,
+        handler_1: BaseCombatHandler,
+        handler_2: BaseCombatHandler,
+        *,
+        fmt: str,
+        team_generator_1: BaseTeamGenerator | None = None,
+        team_generator_2: BaseTeamGenerator | None = None,
+        battle_index: int | None = None,
+    ) -> tuple[BattleResult, BattleResult]:
+        if self.clients is not None:
+            self.clients[0].combat_handler = handler_1
+            self.clients[1].combat_handler = handler_2
+            return await run_battle(
+                *self.clients,
+                fmt=fmt,
+                team_generator_1=team_generator_1,
+                team_generator_2=team_generator_2,
+            )
+        simulator = self.simulator
+        if simulator is None:
+            raise RuntimeError("No backend available")
+        teams: list[TeamSet | None] = []
+        for generator in (team_generator_1, team_generator_2):
+            teams.append(
+                None
+                if generator is None
+                else await generator.generate(
+                    fmt, lambda team: simulator.validate_team(fmt, team)
+                )
+            )
+        index = self.index if battle_index is None else battle_index
+        self.index += 1
+        async with asyncio.timeout(300):
+            result = await simulator.run_battle(
+                handler_1,
+                handler_2,
+                format=fmt,
+                p1_team=teams[0],
+                p2_team=teams[1],
+                request_state=self.request_state,
+                seed=self.seed,
+                index=index,
+                log_manager=self.logger,
+            )
+        return result.p1, result.p2
+
+    def outcome(self, result: BattleResult, seat: int) -> float:
+        return outcome_for(result, self.names[seat])

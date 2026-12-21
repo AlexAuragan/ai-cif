@@ -19,7 +19,6 @@ from typing import override
 
 import torch
 from dotenv import load_dotenv
-from showdown_sdk.classes.client import Client
 from showdown_sdk.classes.combat_handler import (
     BetterHeuristicsCombatHandler,
     MaxBasePowerCombatHandler,
@@ -36,6 +35,7 @@ from showdown_sdk.exceptions import (
     SDKTimeoutError,
 )
 from showdown_sdk.features import battle_to_features
+from showdown_sdk.local_simulator import LocalSimulator
 from showdown_sdk.models.sdk import BattleState, SampleTeamGenerator
 from showdown_sdk.models.sdk.team_generators.team_generator import (
     BaseTeamGenerator,
@@ -48,7 +48,8 @@ from ai_cif.vectorization.tensorizer import (
     BattleTensorizer,
     BattleTensors,
 )
-from scripts.utils.battles import outcome_for, run_battle
+from scripts.utils.battle_backend import bind_run_backend, engine_seed
+from scripts.utils.battles import BattlePair, worker_simulator
 from scripts.utils.gpu import SharedBattleBuffer
 from scripts.utils.model import (
     checkpoint_file_fingerprint,
@@ -712,7 +713,10 @@ def _team_generators(
         + battle_offset * 1_000
         + lane_global_index * 2
     )
-    return SampleTeamGenerator(seed), SampleTeamGenerator(seed + 1)
+    generators = SampleTeamGenerator(seed), SampleTeamGenerator(seed + 1)
+    for generator, side_seed in zip(generators, (seed, seed + 1), strict=True):
+        generator._random.seed(side_seed)
+    return generators
 
 
 async def _pair_lane(
@@ -720,6 +724,7 @@ async def _pair_lane(
     model_1: Participant,
     model_2: Participant,
     url: str,
+    simulator: LocalSimulator | None,
     fmt: str,
     team_seed: int,
     battles: int,
@@ -756,12 +761,6 @@ async def _pair_lane(
         tensorizer=tensorizer,
     )
 
-    client_1 = Client(url, combat_handler=handler_1)
-    client_2 = Client(url, combat_handler=handler_2)
-
-    client_1.log_manager.disable()
-    client_2.log_manager.disable()
-
     team_generator_1, team_generator_2 = _team_generators(
         fmt=fmt,
         team_seed=team_seed,
@@ -780,58 +779,52 @@ async def _pair_lane(
     score_squared_sum = 0.0
     completed = 0
 
-    try:
-        await asyncio.gather(client_1.connect(), client_2.connect())
-        await asyncio.gather(
-            client_1.login(client_1_name), client_2.login(client_2_name)
-        )
-
+    async with BattlePair(
+        simulator=simulator,
+        url=url,
+        names=(client_1_name, client_2_name),
+        request_state=(False, False),
+        seed=engine_seed("pair", team_seed, phase_id),
+    ) as pair:
         while completed < battles:
             global_battle_index = battle_offset + completed
             model_1_on_client_1 = global_battle_index % 2 == 0
 
-            if model_1_on_client_1:
-                client_1.combat_handler = handler_1
-                client_2.combat_handler = handler_2
-                model_1_client = client_1
-            else:
-                client_1.combat_handler = handler_2
-                client_2.combat_handler = handler_1
-                model_1_client = client_2
+            first, second = (
+                (handler_1, handler_2)
+                if model_1_on_client_1
+                else (handler_2, handler_1)
+            )
 
             try:
-                result_1, result_2 = await run_battle(
-                    client_1,
-                    client_2,
+                result_1, result_2 = await pair.run(
+                    first,
+                    second,
                     fmt=fmt,
                     team_generator_1=team_generator_1,
                     team_generator_2=team_generator_2,
+                    battle_index=global_battle_index,
                 )
             except (
                 BattleLifecycleError,
                 BattleReproductionError,
                 SDKTimeoutError,
             ) as error:
+                if pair.simulator is not None:
+                    raise
                 print(
                     "Discarding failed evaluation battle and retrying: "
                     f"worker={worker_index} lane={lane_index} "
                     f"{type(error).__name__}: {error}"
                 )
 
-                await asyncio.gather(
-                    client_1.close(), client_2.close(), return_exceptions=True
-                )
-                await asyncio.gather(
-                    client_1.ensure_connected(), client_2.ensure_connected()
-                )
+                await pair.reconnect()
                 continue
 
-            result = result_1 if model_1_client is client_1 else result_2
-
-            if model_1_client.username is None:
-                raise RuntimeError("Evaluation client has no username")
-
-            outcome = outcome_for(result, model_1_client.username)
+            outcome = pair.outcome(
+                result_1 if model_1_on_client_1 else result_2,
+                0 if model_1_on_client_1 else 1,
+            )
 
             if outcome > 0:
                 wins += 1
@@ -854,11 +847,6 @@ async def _pair_lane(
             ties=ties,
             score_sum=score_sum,
             score_squared_sum=score_squared_sum,
-        )
-
-    finally:
-        await asyncio.gather(
-            client_1.close(), client_2.close(), return_exceptions=True
         )
 
 
@@ -896,45 +884,47 @@ async def _pair_worker_async(
         )
 
     try:
-        tasks = [
-            asyncio.create_task(
-                _pair_lane(
-                    model_1=model_1,
-                    model_2=model_2,
-                    url=url,
-                    fmt=fmt,
-                    team_seed=team_seed,
-                    battles=count,
-                    battle_offset=lane_offsets[lane_index],
-                    worker_index=worker_index,
-                    lane_index=lane_index,
-                    battle_lanes=battle_lanes,
-                    phase_id=phase_id,
-                    tensorizer=tensorizer,
-                    pending=pending,
-                    inference_stats=inference_stats,
+        async with worker_simulator(battle_lanes) as simulator:
+            tasks = [
+                asyncio.create_task(
+                    _pair_lane(
+                        model_1=model_1,
+                        model_2=model_2,
+                        url=url,
+                        simulator=simulator,
+                        fmt=fmt,
+                        team_seed=team_seed,
+                        battles=count,
+                        battle_offset=lane_offsets[lane_index],
+                        worker_index=worker_index,
+                        lane_index=lane_index,
+                        battle_lanes=battle_lanes,
+                        phase_id=phase_id,
+                        tensorizer=tensorizer,
+                        pending=pending,
+                        inference_stats=inference_stats,
+                    )
                 )
-            )
-            for lane_index, count in enumerate(lane_counts)
-            if count > 0
-        ]
+                for lane_index, count in enumerate(lane_counts)
+                if count > 0
+            ]
 
-        try:
-            results = await asyncio.gather(*tasks)
-        except BaseException:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
+            try:
+                results = await asyncio.gather(*tasks)
+            except BaseException:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
 
-        if pending:
-            raise RuntimeError(
-                f"Worker {worker_index} finished with "
-                f"{len(pending)} pending inference requests"
-            )
+            if pending:
+                raise RuntimeError(
+                    f"Worker {worker_index} finished with "
+                    f"{len(pending)} pending inference requests"
+                )
 
-        return merge_pair_results(results), asdict(inference_stats)
+            return merge_pair_results(results), asdict(inference_stats)
 
     finally:
         if pump_task is not None:
@@ -1116,6 +1106,10 @@ def result_to_row(
 async def evaluate_all(args: argparse.Namespace) -> None:
     models_dir = Path(args.models_dir)
     scores_path = Path(args.scores)
+    bind_run_backend(
+        scores_path.with_suffix(scores_path.suffix + ".backend"),
+        existing=scores_path.exists(),
+    )
     participants = discover_participants(models_dir)
     pairs = list(combinations_with_replacement(participants, 2))
     rows = read_scores(scores_path)

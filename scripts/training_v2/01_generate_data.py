@@ -53,7 +53,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--shard-battles", type=positive_int, default=16)
     parser.add_argument("--workers", type=positive_int, default=24)
     parser.add_argument("--seed", type=int, default=42)
-    return parser.parse_args()
+    parser.add_argument(
+        "--backend",
+        choices=("local", "websocket"),
+        default="local",
+        help="Battle backend (default: local)",
+    )
+    args = parser.parse_args()
+    if args.url is not None and args.backend != "websocket":
+        parser.error("--url requires --backend websocket")
+    return args
 
 
 def configure(args: argparse.Namespace) -> None:
@@ -89,6 +98,7 @@ def configure(args: argparse.Namespace) -> None:
 
 def main() -> None:
     args = parse_args()
+    os.environ["AI_CIF_BATTLE_BACKEND"] = args.backend
     os.chdir(ROOT)
     configure(args)
 
