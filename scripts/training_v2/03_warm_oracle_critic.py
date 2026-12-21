@@ -36,7 +36,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Delegate to scripts.train_oracle_critic.main(). A CUDA/ROCm "
-            "PyTorch device and an oracle-capable Showdown server are required."
+            "PyTorch device and a compatible battle backend are required."
         )
     )
     parser.add_argument(
@@ -66,7 +66,15 @@ def parse_args() -> argparse.Namespace:
     runtime.add_argument("--battle-lanes", type=positive_int)
     runtime.add_argument("--gpu-batch-size", type=positive_int)
     runtime.add_argument("--gpu-batch-wait-ms", type=float)
+    parser.add_argument(
+        "--backend",
+        choices=("local", "websocket"),
+        default="local",
+        help="Battle backend (default: local)",
+    )
     args = parser.parse_args()
+    if args.url is not None and args.backend != "websocket":
+        parser.error("--url requires --backend websocket")
     if args.gpu_batch_wait_ms is not None and args.gpu_batch_wait_ms < 0:
         parser.error("--gpu-batch-wait-ms must be >= 0")
     if root_path(args.input) == root_path(args.output):
@@ -78,6 +86,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    os.environ["AI_CIF_BATTLE_BACKEND"] = args.backend
     os.chdir(ROOT)
 
     # The upstream critic CLI has no runtime overrides. Adapt its existing

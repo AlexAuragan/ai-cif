@@ -24,10 +24,8 @@ from time import perf_counter
 import torch
 import wandb
 from dotenv import load_dotenv
-from showdown_sdk.classes.client import Client
 from showdown_sdk.classes.combat_handler import (
     AsyncSimpleHeuristicsCombatHandler,
-    SimpleHeuristicsCombatHandler,
 )
 from showdown_sdk.classes.combat_handler.base_handler import (
     AsyncBaseCombatHandler,
@@ -37,6 +35,7 @@ from showdown_sdk.exceptions import (
     BattleReproductionError,
     SDKTimeoutError,
 )
+from showdown_sdk.local_simulator import LocalSimulator
 from showdown_sdk.models.sdk.team_generators.team_generator import (
     BaseTeamGenerator,
 )
@@ -64,11 +63,12 @@ from ai_cif.vectorization.tensorizer import (
     BattleTensorizer,
     BattleTensors,
 )
+from scripts.utils.battle_backend import bind_run_backend, engine_seed
 from scripts.utils.battles import (
+    BattlePair,
     SeededAsyncTrainingCombatHandler,
-    outcome_for,
-    run_battle,
     team_generators,
+    worker_simulator,
 )
 from scripts.utils.config import (
     MODEL_TYPES,
@@ -1209,8 +1209,7 @@ def _opponent_handler(
 
 async def collect_trajectories(
     *,
-    neural_client: Client,
-    opponent_client: Client,
+    pair: BattlePair,
     handler: AsyncTrainingCombatHandler,
     tensorizer: BattleTensorizer,
     worker_index: int,
@@ -1222,16 +1221,11 @@ async def collect_trajectories(
     opponent_choices: list[OpponentChoice],
     reward_config: RewardConfig,
 ) -> list[Trajectory]:
-    if neural_client.username is None:
-        raise RuntimeError("Neural client has no username")
-
-    neural_client.combat_handler = handler
-
     trajectories: list[Trajectory] = []
     discarded_battles = 0
 
     for choice in opponent_choices:
-        opponent_client.combat_handler = _opponent_handler(
+        opponent_handler = _opponent_handler(
             choice=choice,
             tensorizer=tensorizer,
             worker_index=worker_index,
@@ -1243,9 +1237,9 @@ async def collect_trajectories(
             handler.start_battle()
 
             try:
-                result, _ = await run_battle(
-                    neural_client,
-                    opponent_client,
+                result, _ = await pair.run(
+                    handler,
+                    opponent_handler,
                     fmt=fmt,
                     team_generator_1=team_generator_1,
                     team_generator_2=team_generator_2,
@@ -1258,6 +1252,8 @@ async def collect_trajectories(
                 SDKTimeoutError,
                 RuntimeError,
             ) as error:
+                if pair.simulator is not None:
+                    raise
                 discarded_battles += 1
 
                 print(
@@ -1265,18 +1261,9 @@ async def collect_trajectories(
                     f"{type(error).__name__}: {error}"
                 )
 
-                await asyncio.gather(
-                    neural_client.close(),
-                    opponent_client.close(),
-                    return_exceptions=True,
-                )
+                await pair.reconnect()
 
-                await asyncio.gather(
-                    neural_client.ensure_connected(),
-                    opponent_client.ensure_connected(),
-                )
-
-        outcome = outcome_for(result, neural_client.username)
+        outcome = pair.outcome(result, 0)
         breakdown = breakdown_for(result, outcome, config=reward_config)
 
         trajectory = handler.finish_battle(outcome, breakdown)
@@ -1297,8 +1284,7 @@ async def collect_trajectories(
 
 async def evaluate(
     *,
-    neural_client: Client,
-    opponent_client: Client,
+    pair: BattlePair,
     handler: AsyncNeuralCombatHandler,
     tensorizer: BattleTensorizer,
     worker_index: int,
@@ -1315,11 +1301,6 @@ async def evaluate(
     dict[str, tuple[int, int, int]],
     dict[str, tuple[int, int, int]],
 ]:
-    if neural_client.username is None:
-        raise RuntimeError("Neural client has no username")
-
-    neural_client.combat_handler = handler
-
     wins = 0
     losses = 0
     ties = 0
@@ -1337,7 +1318,7 @@ async def evaluate(
 
     for choice in progress:
         progress.set_postfix_str(choice.model_name)
-        opponent_client.combat_handler = _opponent_handler(
+        opponent_handler = _opponent_handler(
             choice=choice,
             tensorizer=tensorizer,
             worker_index=worker_index,
@@ -1347,9 +1328,9 @@ async def evaluate(
 
         while True:
             try:
-                result, _ = await run_battle(
-                    neural_client,
-                    opponent_client,
+                result, _ = await pair.run(
+                    handler,
+                    opponent_handler,
                     fmt=fmt,
                     team_generator_1=team_generator_1,
                     team_generator_2=team_generator_2,
@@ -1361,22 +1342,16 @@ async def evaluate(
                 SDKTimeoutError,
                 RuntimeError,
             ) as error:
+                if pair.simulator is not None:
+                    raise
                 discarded_battles += 1
                 print(
                     "Discarding failed eval battle and retrying: "
                     f"{type(error).__name__}: {error}"
                 )
-                await asyncio.gather(
-                    neural_client.close(),
-                    opponent_client.close(),
-                    return_exceptions=True,
-                )
-                await asyncio.gather(
-                    neural_client.ensure_connected(),
-                    opponent_client.ensure_connected(),
-                )
+                await pair.reconnect()
 
-        outcome = outcome_for(result, neural_client.username)
+        outcome = pair.outcome(result, 0)
 
         if outcome > 0:
             wins += 1
@@ -1417,6 +1392,7 @@ async def evaluate(
 async def _rollout_lane(
     *,
     url: str,
+    simulator: LocalSimulator | None,
     fmt: str,
     team_seed: int,
     worker_index: int,
@@ -1449,30 +1425,19 @@ async def _rollout_lane(
         ),
     )
 
-    neural_client = Client(url, combat_handler=handler, request_state=True)
-    opponent_client = Client(url, combat_handler=None, request_state=False)
-
-    neural_client.log_manager.disable()
-    opponent_client.log_manager.disable()
-
     team_generator_1, team_generator_2 = team_generators(
         fmt=fmt, team_seed=team_seed, phase_id=phase_id, slot_index=slot_index
     )
 
-    neural_name = f"A{phase_id}N{slot_index}"
-    opponent_name = f"A{phase_id}O{slot_index}"
-
-    try:
-        await asyncio.gather(neural_client.connect(), opponent_client.connect())
-
-        await asyncio.gather(
-            neural_client.login(neural_name),
-            opponent_client.login(opponent_name),
-        )
-
+    async with BattlePair(
+        simulator=simulator,
+        url=url,
+        names=(f"A{phase_id}N{slot_index}", f"A{phase_id}O{slot_index}"),
+        request_state=(True, False),
+        seed=engine_seed("_rollout_lane", team_seed, phase_id, slot_index),
+    ) as pair:
         return await collect_trajectories(
-            neural_client=neural_client,
-            opponent_client=opponent_client,
+            pair=pair,
             handler=handler,
             tensorizer=tensorizer,
             worker_index=worker_index,
@@ -1483,13 +1448,6 @@ async def _rollout_lane(
             team_generator_2=team_generator_2,
             opponent_choices=opponent_choices,
             reward_config=reward_config,
-        )
-
-    finally:
-        await asyncio.gather(
-            neural_client.close(),
-            opponent_client.close(),
-            return_exceptions=True,
         )
 
 
@@ -1529,50 +1487,54 @@ async def _rollout_worker_async(
         offset += count
 
     try:
-        tasks = [
-            asyncio.create_task(
-                _rollout_lane(
-                    url=url,
-                    fmt=fmt,
-                    team_seed=team_seed,
-                    worker_index=worker_index,
-                    lane_index=lane_index,
-                    battle_lanes=battle_lanes,
-                    phase_id=phase_id,
-                    reward_config=reward_config,
-                    tensorizer=tensorizer,
-                    pending=pending,
-                    inference_stats=inference_stats,
-                    opponent_choices=choices,
-                    active_slot_count=active_slot_count,
+        async with worker_simulator(battle_lanes) as simulator:
+            tasks = [
+                asyncio.create_task(
+                    _rollout_lane(
+                        url=url,
+                        simulator=simulator,
+                        fmt=fmt,
+                        team_seed=team_seed,
+                        worker_index=worker_index,
+                        lane_index=lane_index,
+                        battle_lanes=battle_lanes,
+                        phase_id=phase_id,
+                        reward_config=reward_config,
+                        tensorizer=tensorizer,
+                        pending=pending,
+                        inference_stats=inference_stats,
+                        opponent_choices=choices,
+                        active_slot_count=active_slot_count,
+                    )
                 )
-            )
-            for lane_index, choices in enumerate(lane_choices)
-            if choices
-        ]
+                for lane_index, choices in enumerate(lane_choices)
+                if choices
+            ]
 
-        try:
-            chunks = await asyncio.gather(*tasks)
-        except BaseException:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
+            try:
+                chunks = await asyncio.gather(*tasks)
+            except BaseException:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
 
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
 
-        trajectories = [trajectory for chunk in chunks for trajectory in chunk]
+            trajectories = [
+                trajectory for chunk in chunks for trajectory in chunk
+            ]
 
-        if pending:
-            raise RuntimeError(
-                f"Worker {worker_index} finished with "
-                f"{len(pending)} pending inference requests"
-            )
+            if pending:
+                raise RuntimeError(
+                    f"Worker {worker_index} finished with "
+                    f"{len(pending)} pending inference requests"
+                )
 
-        rollout = PackedRollout.from_trajectories(trajectories)
+            rollout = PackedRollout.from_trajectories(trajectories)
 
-        torch.save(rollout, output_path)
-        return output_path
+            torch.save(rollout, output_path)
+            return output_path
 
     finally:
         stop_response_pump(worker_index)
@@ -1612,6 +1574,7 @@ def _rollout_worker(
 async def _evaluation_lane(
     *,
     url: str,
+    simulator: LocalSimulator | None,
     fmt: str,
     team_seed: int,
     worker_index: int,
@@ -1641,32 +1604,19 @@ async def _evaluation_lane(
 
     handler = AsyncNeuralCombatHandler(tensorizer=tensorizer, infer=infer)
 
-    neural_client = Client(url, combat_handler=handler, request_state=False)
-    opponent_client = Client(
-        url, combat_handler=SimpleHeuristicsCombatHandler(), request_state=False
-    )
-
-    neural_client.log_manager.disable()
-    opponent_client.log_manager.disable()
-
     team_generator_1, team_generator_2 = team_generators(
         fmt=fmt, team_seed=team_seed, phase_id=phase_id, slot_index=slot_index
     )
 
-    neural_name = f"E{phase_id}N{slot_index}"
-    opponent_name = f"E{phase_id}O{slot_index}"
-
-    try:
-        await asyncio.gather(neural_client.connect(), opponent_client.connect())
-
-        await asyncio.gather(
-            neural_client.login(neural_name),
-            opponent_client.login(opponent_name),
-        )
-
+    async with BattlePair(
+        simulator=simulator,
+        url=url,
+        names=(f"E{phase_id}N{slot_index}", f"E{phase_id}O{slot_index}"),
+        request_state=(False, False),
+        seed=engine_seed("_evaluation_lane", team_seed, phase_id, slot_index),
+    ) as pair:
         return await evaluate(
-            neural_client=neural_client,
-            opponent_client=opponent_client,
+            pair=pair,
             handler=handler,
             tensorizer=tensorizer,
             worker_index=worker_index,
@@ -1676,13 +1626,6 @@ async def _evaluation_lane(
             team_generator_1=team_generator_1,
             team_generator_2=team_generator_2,
             opponent_choices=opponent_choices,
-        )
-
-    finally:
-        await asyncio.gather(
-            neural_client.close(),
-            opponent_client.close(),
-            return_exceptions=True,
         )
 
 
@@ -1742,43 +1685,45 @@ async def _evaluation_worker_async(
             offset += count
 
     try:
-        tasks = [
-            asyncio.create_task(
-                _evaluation_lane(
-                    url=url,
-                    fmt=fmt,
-                    team_seed=team_seed,
-                    worker_index=worker_index,
-                    lane_index=lane_index,
-                    battle_lanes=battle_lanes,
-                    phase_id=phase_id,
-                    tensorizer=tensorizer,
-                    pending=pending,
-                    opponent_choices=choices,
-                    active_slot_count=active_slot_count,
+        async with worker_simulator(battle_lanes) as simulator:
+            tasks = [
+                asyncio.create_task(
+                    _evaluation_lane(
+                        url=url,
+                        simulator=simulator,
+                        fmt=fmt,
+                        team_seed=team_seed,
+                        worker_index=worker_index,
+                        lane_index=lane_index,
+                        battle_lanes=battle_lanes,
+                        phase_id=phase_id,
+                        tensorizer=tensorizer,
+                        pending=pending,
+                        opponent_choices=choices,
+                        active_slot_count=active_slot_count,
+                    )
                 )
-            )
-            for lane_index, choices in enumerate(lane_choices)
-            if choices
-        ]
+                for lane_index, choices in enumerate(lane_choices)
+                if choices
+            ]
 
-        try:
-            results = await asyncio.gather(*tasks)
-        except BaseException:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
+            try:
+                results = await asyncio.gather(*tasks)
+            except BaseException:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
 
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
 
-        if pending:
-            raise RuntimeError(
-                f"Worker {worker_index} finished with "
-                f"{len(pending)} pending inference requests"
-            )
+            if pending:
+                raise RuntimeError(
+                    f"Worker {worker_index} finished with "
+                    f"{len(pending)} pending inference requests"
+                )
 
-        return _merge_evaluation_results(results)
+            return _merge_evaluation_results(results)
 
     finally:
         stop_response_pump(worker_index)
@@ -3713,6 +3658,18 @@ async def run_population(
         )
 
     population_prefix = args.wandb_name
+    population_dir = population_checkpoint_dir(
+        running_config=running_config, population_prefix=population_prefix
+    )
+    existing = population_dir.exists() or any(
+        member_checkpoint_dir(
+            running_config=running_config,
+            population_prefix=population_prefix,
+            member_index=index,
+        ).exists()
+        for index in range(1, POPULATION_SIZE + 1)
+    )
+    bind_run_backend(population_dir / "battle_backend.txt", existing=existing)
     state = load_population_state(
         running_config=running_config,
         population_prefix=population_prefix,

@@ -20,6 +20,7 @@ from ai_cif.rl.config import (
     VALIDATION_BATTLES_PER_SHARE,
     VOCAB_GEN,
 )
+from scripts.utils.battle_backend import battle_backend
 
 
 def build_manifest() -> dict[str, Any]:
@@ -27,6 +28,7 @@ def build_manifest() -> dict[str, Any]:
         "schema": DATASET_SCHEMA,
         "format": FORMAT,
         "source": "live_semi_random_mixture",
+        "battle_backend": battle_backend(),
         "max_history": MAX_HISTORY,
         "vocab_gen": VOCAB_GEN,
         "seed": SEED,
@@ -155,6 +157,14 @@ def load_cached_manifest(
             "with the current configuration."
         )
 
+    if (
+        not require_complete
+        and manifest.get("battle_backend", "websocket") != battle_backend()
+    ):
+        raise RuntimeError(
+            "Existing dataset was generated with a different battle backend. "
+            "Use the original backend or a new dataset directory."
+        )
     if require_complete:
         assert_manifest_complete(manifest)
 

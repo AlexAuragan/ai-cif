@@ -8,7 +8,7 @@ from typing import Any
 
 import torch
 
-from ai_cif.rl.collection import collect_shard
+from ai_cif.rl.collection import collect_shard, init_collection_worker
 from ai_cif.rl.config import (
     DATA_DIR,
     FORMAT,
@@ -29,6 +29,7 @@ from ai_cif.rl.manifest import (
     next_battle_id,
 )
 from ai_cif.rl.storage import atomic_write_text
+from scripts.utils.battle_backend import battle_backend, engine_seed
 
 
 def generate_battles() -> None:
@@ -51,7 +52,9 @@ def generate_battles() -> None:
     print()
     print("Battle generation")
     print("-----------------")
-    print(f"Server: {WEBSOCKET_URL}")
+    print(f"Backend: {battle_backend()}")
+    if battle_backend() == "websocket":
+        print(f"Server: {WEBSOCKET_URL}")
     print(f"Format: {FORMAT}")
     print(f"Dataset: {DATA_DIR}")
     print(
@@ -103,6 +106,12 @@ def generate_battles() -> None:
                 payload = torch.load(
                     path, map_location="cpu", weights_only=True
                 )
+
+                if (
+                    payload.get("battle_backend", "websocket")
+                    != battle_backend()
+                ):
+                    raise RuntimeError(f"Orphan shard backend differs: {path}")
 
                 battle_ids = payload["battle_ids"]
                 labels = payload["labels"]
@@ -176,7 +185,13 @@ def generate_battles() -> None:
                         "split": split,
                         "battle_count": count,
                         "random_share": random_share,
-                        "seed": (SEED + share_index * 100_000 + start),
+                        "seed": (
+                            engine_seed(
+                                "shard", SEED, split, share_index, start
+                            )
+                            if battle_backend() == "local"
+                            else SEED + share_index * 100_000 + start
+                        ),
                     }
                 )
 
@@ -202,7 +217,11 @@ def generate_battles() -> None:
 
     context = multiprocessing.get_context("spawn")
 
-    with ProcessPoolExecutor(max_workers=WORKERS, mp_context=context) as pool:
+    with ProcessPoolExecutor(
+        max_workers=WORKERS,
+        mp_context=context,
+        initializer=init_collection_worker,
+    ) as pool:
         futures = {pool.submit(collect_shard, job): job for job in jobs}
 
         try:

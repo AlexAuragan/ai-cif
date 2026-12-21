@@ -36,7 +36,7 @@ def parse_args() -> argparse.Namespace:
         description=(
             "Delegate to scripts.train_population.main(). Keep exactly the "
             "same population settings and prefix when resuming. CUDA/ROCm and "
-            "an oracle-capable Showdown server are required."
+            "a compatible battle backend are required."
         )
     )
     parser.add_argument(
@@ -89,7 +89,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--set-model", nargs="*", default=[], metavar="KEY=VALUE"
     )
+    parser.add_argument(
+        "--backend",
+        choices=("local", "websocket"),
+        default="local",
+        help="Battle backend (default: local)",
+    )
     args = parser.parse_args()
+    if args.backend == "local" and any(
+        value.startswith("url=") for value in args.set_running
+    ):
+        parser.error("url= requires --backend websocket")
     if (
         not args.wandb_name
         or args.wandb_name in {".", ".."}
@@ -115,6 +125,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    os.environ["AI_CIF_BATTLE_BACKEND"] = args.backend
     os.chdir(ROOT)
 
     from scripts import train_population as upstream
