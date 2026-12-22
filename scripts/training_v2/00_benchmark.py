@@ -54,17 +54,8 @@ DEFAULT_SEARCH_SPACE: dict[str, dict[str, Any]] = {
     "running.workers": {"type": "int", "min": 2, "max": 20},
     "running.threads": {"type": "int", "min": 1, "max": 4},
     "running.battle_lanes": {"type": "int", "min": 1, "max": 12},
-    "running.gpu_batch_size": {
-        "type": "int",
-        "min": 8,
-        "max": 256,
-        "step": 8,
-    },
-    "running.gpu_batch_wait_ms": {
-        "type": "float",
-        "min": 0.0,
-        "max": 5.0,
-    },
+    "running.gpu_batch_size": {"type": "int", "min": 8, "max": 256, "step": 8},
+    "running.gpu_batch_wait_ms": {"type": "float", "min": 0.0, "max": 5.0},
     "training.rollout_battles": {
         "type": "int",
         "min": 32,
@@ -72,12 +63,7 @@ DEFAULT_SEARCH_SPACE: dict[str, dict[str, Any]] = {
         "step": 32,
     },
     "ppo.epochs": {"type": "int", "min": 1, "max": 4},
-    "ppo.minibatch_size": {
-        "type": "int",
-        "min": 32,
-        "max": 1024,
-        "step": 32,
-    },
+    "ppo.minibatch_size": {"type": "int", "min": 32, "max": 1024, "step": 32},
 }
 
 SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
@@ -249,8 +235,7 @@ def parse_args() -> argparse.Namespace:
         help="Battle backend (default: local)",
     )
     parser.add_argument(
-        "--url",
-        help="Showdown websocket URL (requires --backend websocket)",
+        "--url", help="Showdown websocket URL (requires --backend websocket)"
     )
     parser.add_argument(
         "--resume",
@@ -292,7 +277,9 @@ def _section_type_maps() -> dict[str, dict[str, type]]:
     }
 
 
-def _validate_param_key(key: str, type_maps: dict[str, dict[str, type]]) -> None:
+def _validate_param_key(
+    key: str, type_maps: dict[str, dict[str, type]]
+) -> None:
     if "." not in key:
         raise ValueError(f"Parameter must be section.key: {key!r}")
     section, name = key.split(".", 1)
@@ -422,10 +409,7 @@ def _sample_spec(spec: dict[str, Any], rng: random.Random) -> Any:
 
 
 def _jitter_spec(
-    spec: dict[str, Any],
-    current: float,
-    jitter: float,
-    rng: random.Random,
+    spec: dict[str, Any], current: float, jitter: float, rng: random.Random
 ) -> Any:
     if "choices" in spec:
         return rng.choice(spec["choices"])
@@ -465,9 +449,7 @@ def _jitter_spec(
 
 
 def _sample_config(
-    space: dict[str, dict[str, Any]],
-    fixed: dict[str, Any],
-    rng: random.Random,
+    space: dict[str, dict[str, Any]], fixed: dict[str, Any], rng: random.Random
 ) -> dict[str, Any]:
     config = dict(fixed)
     for key, spec in space.items():
@@ -484,9 +466,7 @@ def _config_key(config: dict[str, Any], param_keys: list[str]) -> str:
 
 
 def _load_refine_parents(
-    path: Path,
-    objective: str,
-    top_n: int,
+    path: Path, objective: str, top_n: int
 ) -> list[dict[str, str]]:
     candidate = root_path(path)
     try:
@@ -505,7 +485,7 @@ def _load_refine_parents(
                 continue
             try:
                 score = float(row.get(objective, ""))
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 continue
             if not math.isfinite(score):
                 continue
@@ -548,7 +528,7 @@ def _generate_configs(
                     continue
                 try:
                     current = float(raw)
-                except (TypeError, ValueError):
+                except TypeError, ValueError:
                     config[key] = _sample_spec(spec, rng)
                     continue
                 config[key] = _jitter_spec(
@@ -640,9 +620,7 @@ def _create_random_checkpoint(path: Path) -> None:
         from scripts.train_population import MODEL_CONFIG, TENSORIZER
         from scripts.utils.model import create_model, save_checkpoint
     except ImportError as exc:  # pragma: no cover - environment failure
-        raise SystemExit(
-            f"Cannot create a random benchmark checkpoint: {exc}"
-        )
+        raise SystemExit(f"Cannot create a random benchmark checkpoint: {exc}")
     model = create_model(torch.device("cpu"), MODEL_CONFIG, "transfomer")
     optimizer = torch.optim.Adam(model.parameters(), lr=5e-5)
     save_checkpoint(
@@ -713,9 +691,7 @@ def _preflight(args: argparse.Namespace, output_dir: Path) -> tuple[Path, bool]:
 
 
 def _collect_run_info(
-    args: argparse.Namespace,
-    initial_weights: Path,
-    random_initial: bool,
+    args: argparse.Namespace, initial_weights: Path, random_initial: bool
 ) -> dict[str, Any]:
     import torch
 
@@ -747,7 +723,7 @@ def _collect_run_info(
 def _terminate_process_group(process: subprocess.Popen) -> None:
     try:
         os.killpg(process.pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError):
+    except ProcessLookupError, PermissionError:
         pass
     try:
         process.wait(timeout=10)
@@ -756,7 +732,7 @@ def _terminate_process_group(process: subprocess.Popen) -> None:
         pass
     try:
         os.killpg(process.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
+    except ProcessLookupError, PermissionError:
         pass
     process.wait()
 
@@ -906,7 +882,7 @@ def _write_summary(
         raw = row.get(objective)
         try:
             score = float(raw)  # type: ignore[arg-type]
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             continue
         if not math.isfinite(score):
             continue
@@ -995,7 +971,7 @@ def main() -> None:
                 existing_rows.append(row)
                 try:
                     completed_trials.add(int(row["trial"]))
-                except (TypeError, ValueError):
+                except TypeError, ValueError:
                     pass
         print(
             f"Resuming {trials_csv}: {len(completed_trials)} completed trials"
@@ -1058,9 +1034,7 @@ def main() -> None:
             row["status"] = status
             row["returncode"] = "" if returncode is None else returncode
             row["wall_seconds"] = round(wall_seconds, 4)
-            row.update(
-                _metrics(iterations, steady, rollout_battles)
-            )
+            row.update(_metrics(iterations, steady, rollout_battles))
             row["error"] = "" if status == "success" else _tail(log_path)
             writer.writerow(row)
             handle.flush()

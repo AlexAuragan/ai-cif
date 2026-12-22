@@ -64,6 +64,33 @@ class DerivedSeedTests(unittest.TestCase):
         self.assertEqual(expected[1], actual[1])
         torch.testing.assert_close(expected[2], actual[2])
 
+    def test_restore_rng_state_moves_accelerator_tensors_to_cpu(self) -> None:
+        class DeviceTensor:
+            def __init__(self, device_type: str, value: str) -> None:
+                self.device = SimpleNamespace(type=device_type)
+                self.value = value
+
+            def cpu(self) -> str:
+                return self.value
+
+        previous = random.getstate()
+        try:
+            state = {
+                "python": previous,
+                "torch": DeviceTensor("cuda", "cpu-torch-state"),
+                "cuda": [DeviceTensor("cuda", "cpu-cuda-state")],
+            }
+            with (
+                patch.object(torch.cuda, "is_available", return_value=True),
+                patch.object(torch, "set_rng_state") as set_torch_state,
+                patch.object(torch.cuda, "set_rng_state_all") as set_cuda,
+            ):
+                restore_rng_state(state)
+            set_torch_state.assert_called_once_with("cpu-torch-state")
+            set_cuda.assert_called_once_with(["cpu-cuda-state"])
+        finally:
+            random.setstate(previous)
+
 
 class TeamGeneratorSeedTests(unittest.TestCase):
     def test_generators_use_stable_lane_local_random_streams(self) -> None:

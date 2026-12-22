@@ -61,6 +61,13 @@ def capture_rng_state() -> dict:
     return state
 
 
+def _rng_state_on_cpu(value: torch.Tensor) -> torch.Tensor:
+    # Checkpoints can be loaded with map_location=cuda, which moves the saved
+    # CPU RNG ByteTensors to the accelerator. PyTorch only accepts CPU tensors
+    # for set_rng_state/set_rng_state_all.
+    return value.cpu() if value.device.type != "cpu" else value
+
+
 def restore_rng_state(state: dict) -> None:
     """Restore states returned by :func:`capture_rng_state`.
 
@@ -69,7 +76,7 @@ def restore_rng_state(state: dict) -> None:
     """
 
     random.setstate(state["python"])
-    torch.set_rng_state(state["torch"])
+    torch.set_rng_state(_rng_state_on_cpu(state["torch"]))
 
     if "numpy" in state:
         try:
@@ -80,4 +87,6 @@ def restore_rng_state(state: dict) -> None:
             np.random.set_state(state["numpy"])
 
     if "cuda" in state and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(state["cuda"])
+        torch.cuda.set_rng_state_all(
+            [_rng_state_on_cpu(value) for value in state["cuda"]]
+        )
