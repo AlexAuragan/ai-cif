@@ -2978,6 +2978,7 @@ def _training_log_data(
     rollout_inference_stats: GpuInferenceStats,
     metrics,
     recovery: bool,
+    learning_rate: float,
     step_seconds: float,
     overhead_seconds: float,
 ) -> dict[str, float | int]:
@@ -3005,6 +3006,7 @@ def _training_log_data(
         f"{prefix}/rollout_battles_per_second": (
             battle_count / rollout_seconds
         ),
+        f"{prefix}/rollout_decisions_per_second": (decisions / rollout_seconds),
         f"{prefix}/ppo_seconds": ppo_seconds,
         f"{prefix}/policy_loss": metrics.policy_loss,
         f"{prefix}/value_loss": metrics.value_loss,
@@ -3028,6 +3030,21 @@ def _training_log_data(
         "gpu_inference/seconds": (
             rollout_inference_stats.total_inference_seconds
         ),
+        "gpu_inference/requests_per_inference_second": (
+            rollout_inference_stats.requests_per_inference_second
+        ),
+        "optimizer/learning_rate": learning_rate,
+        "battle/own_hp_fraction": (
+            sum(item.own_hp_fraction for item in reward_breakdowns)
+            / battle_count
+        ),
+        "battle/enemy_hp_fraction": (
+            sum(item.enemy_hp_fraction for item in reward_breakdowns)
+            / battle_count
+        ),
+        "battle/mean_moves": (
+            sum(item.move_count for item in reward_breakdowns) / battle_count
+        ),
         "reward/total": (
             sum(item.total for item in reward_breakdowns) / battle_count
         ),
@@ -3046,6 +3063,33 @@ def _training_log_data(
         f"{prefix}/step_seconds": step_seconds,
         f"{prefix}/overhead_seconds": overhead_seconds,
     }
+
+    if metrics.public_value_loss is not None:
+        log_data[f"{prefix}/public_value_loss"] = metrics.public_value_loss
+
+    if prefix == "train":
+        # Compatibility aliases for the v1 train.py W&B keys.
+        log_data.update(
+            {
+                "rollout/seconds": rollout_seconds,
+                "rollout/battles_per_second": battle_count / rollout_seconds,
+                "rollout/decisions_per_second": decisions / rollout_seconds,
+                "ppo/seconds": ppo_seconds,
+                "ppo/policy_loss": metrics.policy_loss,
+                "ppo/value_loss": metrics.value_loss,
+                "ppo/entropy": metrics.entropy,
+                "ppo/total_loss": metrics.total_loss,
+                "ppo/approx_kl": metrics.approx_kl,
+                "ppo/max_approx_kl": metrics.max_approx_kl,
+                "ppo/clip_fraction": metrics.clip_fraction,
+                "ppo/mean_value": metrics.mean_value,
+                "ppo/mean_return": metrics.mean_return,
+                "ppo/explained_variance": metrics.explained_variance,
+                "ppo/early_stop": int(metrics.early_stop),
+            }
+        )
+        if metrics.public_value_loss is not None:
+            log_data["ppo/public_value_loss"] = metrics.public_value_loss
 
     log_data.update(
         _training_group_log_data(
@@ -3275,6 +3319,7 @@ async def train_member_block(
                     opponent_choices=opponent_choices,
                     metrics=metrics,
                     recovery=False,
+                    learning_rate=optimizer.param_groups[0]["lr"],
                     step_seconds=step_seconds,
                     overhead_seconds=overhead_seconds,
                 )
@@ -3539,6 +3584,7 @@ async def train_member_recovery_updates(
                     rollout_inference_stats=rollout_inference_stats,
                     metrics=metrics,
                     recovery=True,
+                    learning_rate=optimizer.param_groups[0]["lr"],
                     step_seconds=step_seconds,
                     overhead_seconds=overhead_seconds,
                 )
