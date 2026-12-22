@@ -210,14 +210,28 @@ class TrainingV2ScriptTests(unittest.TestCase):
         for item in configs:
             self.assertEqual(item, config)
 
-    def test_benchmark_interpolate_generates_endpoints(self) -> None:
+    def test_benchmark_interpolate_generates_sensible_candidates(self) -> None:
         script = load_script("00_benchmark_interpolate.py")
-        configs = script._interpolate_configs(5)
-        self.assertEqual(len(configs), 5)
-        self.assertEqual(configs[0], script.CONFIG_A)
-        self.assertEqual(configs[-1], script.CONFIG_B)
-        self.assertEqual(configs[2]["running.workers"], 14)
-        self.assertEqual(configs[2]["running.battle_lanes"], 5)
+        candidates = script._candidate_configs()
+        self.assertEqual(len(candidates), 7)
+        labels = [label for label, _ in candidates]
+        self.assertEqual(labels[:2], ["A", "B"])
+        by_label = dict(candidates)
+        self.assertEqual(by_label["A"], script.CONFIG_A)
+        self.assertEqual(by_label["B"], script.CONFIG_B)
+        self.assertEqual(by_label["mid-25"]["running.workers"], 15)
+        self.assertEqual(by_label["mid-50"]["running.battle_lanes"], 5)
+        self.assertEqual(by_label["mid-75"]["running.gpu_batch_size"], 232)
+        self.assertEqual(by_label["hybrid-A-runtime"]["running.workers"], 16)
+        self.assertEqual(
+            by_label["hybrid-A-runtime"]["running.battle_lanes"], 7
+        )
+        self.assertEqual(by_label["hybrid-B-runtime"]["running.workers"], 11)
+        self.assertEqual(
+            by_label["hybrid-B-runtime"]["running.battle_lanes"], 3
+        )
+        for _, config in candidates:
+            self.assertEqual(set(config), set(script.PARAM_KEYS))
 
     def test_benchmark_builds_bounded_stage4_command(self) -> None:
         script = load_script("00_benchmark.py")

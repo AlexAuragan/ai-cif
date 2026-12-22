@@ -1,8 +1,9 @@
-"""Interpolate the two best benchmark configurations and repeat them.
+"""Test the two best benchmark configurations plus sensible configs between.
 
-Runs five linear interpolation points between the previous sweep's best config
-(CONFIG_A) and the narrowed sweep's best config (CONFIG_B), repeating each
-configuration to reduce noise. Extra arguments are forwarded to 00_benchmark.py.
+Runs both endpoint configurations (the previous sweep's best CONFIG_A and the
+narrowed sweep's best CONFIG_B), rounded intermediate configurations, and two
+runtime-only hybrids. Each configuration is repeated to reduce noise. Extra
+arguments are forwarded to 00_benchmark.py.
 """
 
 from __future__ import annotations
@@ -10,7 +11,6 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import math
 import shlex
 import statistics
 import subprocess
@@ -44,21 +44,10 @@ CONFIG_B: dict[str, Any] = {
     "ppo.minibatch_size": 288,
 }
 
-INTEGER_KEYS = frozenset(
-    {
-        "running.workers",
-        "running.threads",
-        "running.battle_lanes",
-        "running.gpu_batch_size",
-        "training.rollout_battles",
-        "ppo.epochs",
-        "ppo.minibatch_size",
-    }
-)
 PARAM_KEYS = list(CONFIG_A)
 SUMMARY_FIELDS = [
     "config",
-    "t",
+    "label",
     *PARAM_KEYS,
     "trial_count",
     "success_count",
@@ -92,7 +81,7 @@ def parse_args() -> argparse.Namespace:
         "--repeats",
         type=positive_int,
         default=2,
-        help="Repeats per interpolated configuration (default: 2)",
+        help="Repeats per candidate configuration (default: 2)",
     )
     parser.add_argument(
         "--iterations",
@@ -102,12 +91,6 @@ def parse_args() -> argparse.Namespace:
             "PPO updates per population member per trial (default: 3, which "
             "gives four steady samples per trial)"
         ),
-    )
-    parser.add_argument(
-        "--steps",
-        type=positive_int,
-        default=5,
-        help="Interpolation points including both endpoints (default: 5)",
     )
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--seed", type=int, default=42)
@@ -119,28 +102,72 @@ def parse_args() -> argparse.Namespace:
         help="Battle backend (default: local)",
     )
     args, extra = parser.parse_known_args()
-    if args.steps < 2:
-        parser.error("--steps must be at least 2")
     args.extra = extra
     return args
 
 
-def _interpolate_configs(steps: int) -> list[dict[str, Any]]:
-    configs: list[dict[str, Any]] = []
-    for index in range(steps):
-        t = index / (steps - 1)
-        config: dict[str, Any] = {}
-        for key in PARAM_KEYS:
-            a = CONFIG_A[key]
-            b = CONFIG_B[key]
-            value = a + (b - a) * t
-            if key in INTEGER_KEYS:
-                value = math.floor(value + 0.5)
-            else:
-                value = round(value, 6)
-            config[key] = value
-        configs.append(config)
-    return configs
+def _candidate_configs() -> list[tuple[str, dict[str, Any]]]:
+    """Both endpoints, rounded midpoints, and two runtime-only hybrids."""
+
+    mid_25: dict[str, Any] = {
+        "running.workers": 15,
+        "running.threads": 3,
+        "running.battle_lanes": 4,
+        "running.gpu_batch_size": 208,
+        "running.gpu_batch_wait_ms": 2.09,
+        "training.rollout_battles": 96,
+        "ppo.epochs": 1,
+        "ppo.minibatch_size": 336,
+    }
+    mid_50: dict[str, Any] = {
+        "running.workers": 14,
+        "running.threads": 3,
+        "running.battle_lanes": 5,
+        "running.gpu_batch_size": 216,
+        "running.gpu_batch_wait_ms": 2.41,
+        "training.rollout_battles": 96,
+        "ppo.epochs": 1,
+        "ppo.minibatch_size": 320,
+    }
+    mid_75: dict[str, Any] = {
+        "running.workers": 12,
+        "running.threads": 2,
+        "running.battle_lanes": 6,
+        "running.gpu_batch_size": 232,
+        "running.gpu_batch_wait_ms": 2.73,
+        "training.rollout_battles": 96,
+        "ppo.epochs": 1,
+        "ppo.minibatch_size": 304,
+    }
+    hybrid_a_runtime: dict[str, Any] = {
+        "running.workers": 16,
+        "running.threads": 3,
+        "running.battle_lanes": 7,
+        "running.gpu_batch_size": 240,
+        "running.gpu_batch_wait_ms": 3.042738,
+        "training.rollout_battles": 96,
+        "ppo.epochs": 1,
+        "ppo.minibatch_size": 288,
+    }
+    hybrid_b_runtime: dict[str, Any] = {
+        "running.workers": 11,
+        "running.threads": 2,
+        "running.battle_lanes": 3,
+        "running.gpu_batch_size": 192,
+        "running.gpu_batch_wait_ms": 1.776354,
+        "training.rollout_battles": 96,
+        "ppo.epochs": 1,
+        "ppo.minibatch_size": 352,
+    }
+    return [
+        ("A", dict(CONFIG_A)),
+        ("B", dict(CONFIG_B)),
+        ("mid-25", mid_25),
+        ("mid-50", mid_50),
+        ("mid-75", mid_75),
+        ("hybrid-A-runtime", hybrid_a_runtime),
+        ("hybrid-B-runtime", hybrid_b_runtime),
+    ]
 
 
 def _build_command(
@@ -178,7 +205,10 @@ def _float_or_none(value: str | None) -> float | None:
 
 
 def _aggregate(
-    output_dir: Path, configs: list[dict[str, Any]], repeats: int
+    output_dir: Path,
+    labels: list[str],
+    configs: list[dict[str, Any]],
+    repeats: int,
 ) -> None:
     trials_csv = output_dir / "trials.csv"
     if not trials_csv.is_file():
@@ -202,7 +232,7 @@ def _aggregate(
         successes = [row for row in group if row.get("status") == "success"]
         summary: dict[str, Any] = {
             "config": index + 1,
-            "t": round(index / (len(configs) - 1), 4),
+            "label": labels[index],
             **config,
             "trial_count": len(group),
             "success_count": len(successes),
@@ -247,11 +277,11 @@ def _aggregate(
         value = _float_or_none(str(summary["mean_of_battles_per_second"]))
         return float("-inf") if value is None else value
 
-    print("\nInterpolation summary (sorted by mean battles/s):")
+    print("\nCandidate summary (sorted by mean battles/s):")
     for summary in sorted(summaries, key=sort_key, reverse=True):
         print(
             f"config {summary['config']}/{len(configs)} "
-            f"t={summary['t']} "
+            f"label={summary['label']} "
             f"mean_bps={summary['mean_of_battles_per_second']} "
             f"median_bps={summary['median_of_battles_per_second']} "
             f"min={summary['min_battles_per_second']} "
@@ -272,7 +302,9 @@ def _aggregate(
 
 def main() -> None:
     args = parse_args()
-    configs = _interpolate_configs(args.steps)
+    candidates = _candidate_configs()
+    labels = [label for label, _ in candidates]
+    configs = [config for _, config in candidates]
     if args.output_dir is None:
         stamp = time.strftime("%Y%m%d_%H%M%S")
         output_dir = ROOT / "benchmarks" / f"interpolate_{stamp}"
@@ -288,10 +320,12 @@ def main() -> None:
             {
                 "config_a": CONFIG_A,
                 "config_b": CONFIG_B,
-                "steps": args.steps,
                 "repeats": args.repeats,
                 "iterations": args.iterations,
-                "configs": configs,
+                "candidates": [
+                    {"label": label, "config": config}
+                    for label, config in candidates
+                ],
             },
             indent=2,
         )
@@ -299,7 +333,7 @@ def main() -> None:
         encoding="utf-8",
     )
     print(
-        f"Running {len(configs)} interpolated configs x {args.repeats} "
+        f"Running {len(configs)} candidate configs x {args.repeats} "
         f"repeats, {args.iterations} iterations per member"
     )
     command = _build_command(args, output_dir, configs_path)
@@ -307,7 +341,7 @@ def main() -> None:
     result = subprocess.run(command, cwd=ROOT, check=False)
     if result.returncode != 0:
         raise SystemExit(result.returncode)
-    _aggregate(output_dir, configs, args.repeats)
+    _aggregate(output_dir, labels, configs, args.repeats)
 
 
 if __name__ == "__main__":
