@@ -221,6 +221,23 @@ def parse_args() -> argparse.Namespace:
         help="Relative jitter around parent numeric values (default: 0.3)",
     )
     parser.add_argument(
+        "--configs-file",
+        type=Path,
+        help=(
+            "JSON file containing a list of explicit configuration objects "
+            "to run instead of sampling or refining"
+        ),
+    )
+    parser.add_argument(
+        "--repeats",
+        type=positive_int,
+        default=1,
+        help=(
+            "Repeat each explicit configuration this many times (with "
+            "--configs-file; default: 1)"
+        ),
+    )
+    parser.add_argument(
         "--objective",
         choices=sorted(OBJECTIVES),
         default="battles_per_second",
@@ -263,6 +280,8 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.url is not None and args.backend != "websocket":
         parser.error("--url requires --backend websocket")
+    if args.configs_file is not None and args.refine_from is not None:
+        parser.error("--configs-file cannot be combined with --refine-from")
     return args
 
 
@@ -501,12 +520,65 @@ def _load_refine_parents(
     return [row for _, row in scored[:top_n]]
 
 
+def _default_for_key(key: str) -> Any:
+    section, name = key.split(".", 1)
+    defaults = SECTION_DEFAULTS.get(section, {})
+    if name in defaults:
+        return defaults[name]
+    raise SystemExit(f"Configuration is missing {key!r} and it has no default")
+
+
+def _load_explicit_configs(
+    path: Path, fixed: dict[str, Any], param_keys: list[str]
+) -> list[dict[str, Any]]:
+    candidate = root_path(path)
+    try:
+        data = json.loads(candidate.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise SystemExit(f"Cannot read configs file {path}: {exc}")
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"Invalid JSON in configs file {path}: {exc}")
+    if not isinstance(data, list) or not data:
+        raise SystemExit("Configs file must be a non-empty JSON list")
+    type_maps = _section_type_maps()
+    allowed_keys = set(param_keys)
+    configs: list[dict[str, Any]] = []
+    for index, item in enumerate(data, start=1):
+        if not isinstance(item, dict):
+            raise SystemExit(f"Configuration {index} must be a JSON object")
+        for key in item:
+            try:
+                _validate_param_key(key, type_maps)
+            except ValueError as exc:
+                raise SystemExit(f"Configuration {index}: {exc}")
+            if key not in allowed_keys:
+                raise SystemExit(
+                    f"Configuration {index} has key {key!r} not present in "
+                    "the search space or --fixed"
+                )
+        config: dict[str, Any] = {}
+        for key in param_keys:
+            if key in fixed:
+                config[key] = fixed[key]
+            elif key in item:
+                config[key] = item[key]
+            else:
+                config[key] = _default_for_key(key)
+        configs.append(config)
+    return configs
+
+
 def _generate_configs(
     args: argparse.Namespace,
     space: dict[str, dict[str, Any]],
     fixed: dict[str, Any],
     param_keys: list[str],
 ) -> list[dict[str, Any]]:
+    configs_file = getattr(args, "configs_file", None)
+    if configs_file is not None:
+        configs = _load_explicit_configs(configs_file, fixed, param_keys)
+        repeats = getattr(args, "repeats", 1)
+        return [dict(config) for config in configs for _ in range(repeats)]
     rng = random.Random(args.seed)
     parents: list[dict[str, str]] | None = None
     if args.refine_from is not None:
@@ -992,7 +1064,7 @@ def main() -> None:
         for index, config in enumerate(configs, start=1):
             if index in completed_trials:
                 continue
-            print(f"[trial {index}/{args.trials}] {config}")
+            print(f"[trial {index}/{len(configs)}] {config}")
             trial_dir = work_dir / f"trial_{index:04d}"
             if trial_dir.exists():
                 shutil.rmtree(trial_dir)

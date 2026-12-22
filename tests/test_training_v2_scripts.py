@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_DIR = ROOT / "scripts" / "training_v2"
 SCRIPT_NAMES = (
     "00_benchmark.py",
+    "00_benchmark_interpolate.py",
     "01_generate_data.py",
     "02_train_behavior_cloning.py",
     "03_warm_oracle_critic.py",
@@ -182,6 +183,41 @@ class TrainingV2ScriptTests(unittest.TestCase):
                 observed["names"],
                 ["001/iteration_01001.pt", "002/iteration_01001.pt"],
             )
+
+    def test_benchmark_loads_explicit_configs_and_repeats(self) -> None:
+        script = load_script("00_benchmark.py")
+        config = {
+            "running.workers": 12,
+            "running.threads": 2,
+            "running.battle_lanes": 4,
+            "running.gpu_batch_size": 128,
+            "running.gpu_batch_wait_ms": 1.5,
+            "training.rollout_battles": 64,
+            "ppo.epochs": 1,
+            "ppo.minibatch_size": 128,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "configs.json"
+            path.write_text(json.dumps([config]), encoding="utf-8")
+            args = SimpleNamespace(configs_file=path, repeats=3)
+            configs = script._generate_configs(
+                args,
+                script.DEFAULT_SEARCH_SPACE,
+                {},
+                list(script.DEFAULT_SEARCH_SPACE),
+            )
+        self.assertEqual(len(configs), 3)
+        for item in configs:
+            self.assertEqual(item, config)
+
+    def test_benchmark_interpolate_generates_endpoints(self) -> None:
+        script = load_script("00_benchmark_interpolate.py")
+        configs = script._interpolate_configs(5)
+        self.assertEqual(len(configs), 5)
+        self.assertEqual(configs[0], script.CONFIG_A)
+        self.assertEqual(configs[-1], script.CONFIG_B)
+        self.assertEqual(configs[2]["running.workers"], 14)
+        self.assertEqual(configs[2]["running.battle_lanes"], 5)
 
     def test_benchmark_builds_bounded_stage4_command(self) -> None:
         script = load_script("00_benchmark.py")
