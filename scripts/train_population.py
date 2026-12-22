@@ -9,6 +9,7 @@ import multiprocessing
 import os
 import queue
 import random
+import shutil
 import tempfile
 import threading
 from collections.abc import Awaitable, Callable
@@ -130,8 +131,8 @@ PPO_CONFIG = PPOConfig(
     value_coef=0.5,
     entropy_coef=0.01,
     max_grad_norm=0.5,
-    epochs=4,
-    minibatch_size=1024,
+    epochs=1,
+    minibatch_size=352,
     kl_target=0.02,
     kl_ratio_threshold=2,
     gamma=1,
@@ -141,7 +142,7 @@ PPO_CONFIG = PPOConfig(
 
 TRAINING_CONFIG = TrainingConfig(
     iterations=2000,
-    rollout_battles=1000,
+    rollout_battles=96,
     # Kept because TrainingConfig requires it. Population evaluation below uses
     # EVAL_BATTLES_PER_OPPONENT instead of a single total battle count.
     eval_battles=1000,
@@ -154,14 +155,14 @@ RUNNING_CONFIG = RunningConfig(
     url=DEFAULT_WEBSOCKET_URL,
     format="gen4randombattle",
     workers=16,
-    threads=1,
+    threads=3,
     checkpoint_dir=Path("checkpoints"),
     wandb_project="ai-cif",
     wandb_entity=None,
-    battle_lanes=15,
+    battle_lanes=3,
     eval_battle_lanes=20,
-    gpu_batch_size=128,
-    gpu_batch_wait_ms=2,
+    gpu_batch_size=192,
+    gpu_batch_wait_ms=1.776354,
 )
 
 TENSORIZER = BattleTensorizer(max_history=32, vocab_gen=4)
@@ -186,6 +187,7 @@ MODEL_CONFIG = ModelConfig(
 # 10*k -> 10*(k+1) against that frozen population. This keeps opponent strength
 # fair even though members are trained sequentially on one desktop GPU.
 POPULATION_SIZE = 4
+POPULATION_GROWTH_SCHEDULE: list[tuple[int, int]] = []
 STEPS_PER_ROUND = 10
 
 # Change this one path to your supervised-learning checkpoint.
@@ -313,12 +315,51 @@ def evaluation_snapshot_iterations(
     return historical_snapshot_iterations(current_iteration)[-limit:]
 
 
+def normalized_population_schedule() -> list[tuple[int, int]]:
+    if not POPULATION_GROWTH_SCHEDULE:
+        return [(INITIAL_STEP, POPULATION_SIZE)]
+    return [(int(step), int(size)) for step, size in POPULATION_GROWTH_SCHEDULE]
+
+
+def population_size_at_step(step: int) -> int:
+    schedule = normalized_population_schedule()
+    size = schedule[0][1]
+    for boundary, count in schedule:
+        if step >= boundary:
+            size = count
+        else:
+            break
+    return size
+
+
+def member_join_iterations() -> dict[int, int]:
+    schedule = normalized_population_schedule()
+    final_size = max(count for _, count in schedule)
+    joins: dict[int, int] = {}
+    for member_index in range(1, final_size + 1):
+        for boundary, count in schedule:
+            if count >= member_index:
+                joins[member_index] = boundary
+                break
+    return joins
+
+
 def make_historical_pool(
     *,
     current_iteration: int,
     team_seed: int,
     active_member_index: int | None = None,
+    population_size: int | None = None,
+    join_iterations: dict[int, int] | None = None,
 ) -> list[tuple[int, int]]:
+    population_size = (
+        POPULATION_SIZE if population_size is None else population_size
+    )
+    joins = (
+        join_iterations
+        if join_iterations is not None
+        else member_join_iterations()
+    )
     # All members share the same supervised checkpoint at iteration 0, so one
     # reference is enough; loading ten identical copies only wastes GPU memory.
     pool: list[tuple[int, int]] = [(1, INITIAL_STEP)]
@@ -332,9 +373,10 @@ def make_historical_pool(
     # Guarantee genuine own-history self-play. The single shared baseline is a
     # fixed opponent, not a substitute for the active member's old checkpoint.
     if active_member_index is not None:
-        if not 1 <= active_member_index <= POPULATION_SIZE:
+        if not 1 <= active_member_index <= population_size:
             raise ValueError("active_member_index is outside the population")
-        pool.append((active_member_index, snapshots[-1]))
+        if joins.get(active_member_index, INITIAL_STEP) <= snapshots[-1]:
+            pool.append((active_member_index, snapshots[-1]))
 
     # First take one model from as many other snapshot generations as possible.
     # This avoids accidentally sampling a pool made entirely of similar ages.
@@ -347,17 +389,23 @@ def make_historical_pool(
         if len(pool) >= HISTORICAL_POOL_SIZE:
             return pool
 
-        members = list(range(1, POPULATION_SIZE + 1))
+        members = [
+            member_index
+            for member_index in range(1, population_size + 1)
+            if joins.get(member_index, INITIAL_STEP) <= iteration
+        ]
         rng.shuffle(members)
-        pool.append((members[0], iteration))
+        if members:
+            pool.append((members[0], iteration))
 
     # If the run is still young, fill remaining slots with other members from
     # the snapshot generations that do exist.
     remaining = [
         (member_index, iteration)
         for iteration in snapshots
-        for member_index in range(1, POPULATION_SIZE + 1)
-        if (member_index, iteration) not in pool
+        for member_index in range(1, population_size + 1)
+        if joins.get(member_index, INITIAL_STEP) <= iteration
+        and (member_index, iteration) not in pool
     ]
     rng.shuffle(remaining)
     pool.extend(remaining[: HISTORICAL_POOL_SIZE - len(pool)])
@@ -458,7 +506,17 @@ def evaluation_history_choices(
     battles_per_opponent: int = EVAL_BATTLES_PER_OPPONENT,
     history_snapshot_limit: int = EVAL_HISTORY_SNAPSHOT_LIMIT,
     competitors_per_snapshot: int = EVAL_COMPETITOR_HISTORY_PER_SNAPSHOT,
+    population_size: int | None = None,
+    join_iterations: dict[int, int] | None = None,
 ) -> tuple[list[OpponentChoice], list[tuple[int, int]]]:
+    population_size = (
+        POPULATION_SIZE if population_size is None else population_size
+    )
+    joins = (
+        join_iterations
+        if join_iterations is not None
+        else member_join_iterations()
+    )
     choices: list[OpponentChoice] = []
     model_refs: list[tuple[int, int]] = []
 
@@ -474,9 +532,14 @@ def evaluation_history_choices(
         for _ in range(battles_per_opponent)
     )
 
-    for iteration in evaluation_snapshot_iterations(
-        population_step, limit=history_snapshot_limit
-    ):
+    snapshots = [
+        iteration
+        for iteration in evaluation_snapshot_iterations(
+            population_step, limit=history_snapshot_limit
+        )
+        if joins.get(active_member_index, INITIAL_STEP) <= iteration
+    ]
+    for iteration in snapshots:
         own_ref = (active_member_index, iteration)
         model_refs.append(own_ref)
         choices.extend(
@@ -493,8 +556,9 @@ def evaluation_history_choices(
 
         competitors = [
             member_index
-            for member_index in range(1, POPULATION_SIZE + 1)
+            for member_index in range(1, population_size + 1)
             if member_index != active_member_index
+            and joins.get(member_index, INITIAL_STEP) <= iteration
         ]
         rng = random.Random(
             team_seed + active_member_index * 10_007 + iteration * 1_000_003
@@ -530,6 +594,8 @@ def make_evaluation_opponent_schedule(
     battles_per_opponent: int = EVAL_BATTLES_PER_OPPONENT,
     history_snapshot_limit: int = EVAL_HISTORY_SNAPSHOT_LIMIT,
     competitors_per_snapshot: int = EVAL_COMPETITOR_HISTORY_PER_SNAPSHOT,
+    population_size: int | None = None,
+    join_iterations: dict[int, int] | None = None,
 ) -> tuple[list[OpponentChoice], list[tuple[int, int]]]:
     history_choices, history_refs = evaluation_history_choices(
         active_member_index=active_member_index,
@@ -538,6 +604,8 @@ def make_evaluation_opponent_schedule(
         battles_per_opponent=battles_per_opponent,
         history_snapshot_limit=history_snapshot_limit,
         competitors_per_snapshot=competitors_per_snapshot,
+        population_size=population_size,
+        join_iterations=join_iterations,
     )
 
     choices = [
@@ -1007,8 +1075,52 @@ def validate_population_config(
     config: PopulationConfig = DEFAULT_POPULATION_CONFIG,
     tensorizer: BattleTensorizer = TENSORIZER,
 ) -> None:
-    if POPULATION_SIZE < 2:
-        raise ValueError("POPULATION_SIZE must be at least 2")
+    if POPULATION_SIZE < 1:
+        raise ValueError("POPULATION_SIZE must be at least 1")
+
+    if POPULATION_GROWTH_SCHEDULE:
+        previous_step: int | None = None
+        previous_size = 0
+        for step, size in POPULATION_GROWTH_SCHEDULE:
+            if (
+                isinstance(step, bool)
+                or not isinstance(step, int)
+                or isinstance(size, bool)
+                or not isinstance(size, int)
+            ):
+                raise TypeError(
+                    "POPULATION_GROWTH_SCHEDULE entries must be (int, int)"
+                )
+            if not INITIAL_STEP <= step <= LAST_STEP:
+                raise ValueError(
+                    "POPULATION_GROWTH_SCHEDULE steps must be within "
+                    "INITIAL_STEP..LAST_STEP"
+                )
+            if (step - INITIAL_STEP) % STEPS_PER_ROUND != 0:
+                raise ValueError(
+                    "POPULATION_GROWTH_SCHEDULE steps must align with "
+                    "STEPS_PER_ROUND"
+                )
+            if previous_step is not None and step <= previous_step:
+                raise ValueError(
+                    "POPULATION_GROWTH_SCHEDULE steps must be strictly "
+                    "increasing"
+                )
+            if not 1 <= size <= POPULATION_SIZE:
+                raise ValueError(
+                    "POPULATION_GROWTH_SCHEDULE sizes must be between 1 and "
+                    "POPULATION_SIZE"
+                )
+            if previous_size and size < previous_size:
+                raise ValueError(
+                    "POPULATION_GROWTH_SCHEDULE must be non-decreasing"
+                )
+            previous_step = step
+            previous_size = size
+        if POPULATION_GROWTH_SCHEDULE[0][0] != INITIAL_STEP:
+            raise ValueError(
+                "POPULATION_GROWTH_SCHEDULE must start at INITIAL_STEP"
+            )
 
     if STEPS_PER_ROUND <= 0:
         raise ValueError("STEPS_PER_ROUND must be positive")
@@ -1107,7 +1219,11 @@ def make_opponent_schedule(
     phase_id: int,
     team_seed: int,
     historical_pool: list[tuple[int, int]],
+    population_size: int | None = None,
 ) -> list[OpponentChoice]:
+    population_size = (
+        POPULATION_SIZE if population_size is None else population_size
+    )
     counts = _weighted_group_counts(battles)
 
     rng = random.Random(
@@ -1132,9 +1248,11 @@ def make_opponent_schedule(
     if current_count > 0:
         opponents = [
             member_index
-            for member_index in range(1, POPULATION_SIZE + 1)
+            for member_index in range(1, population_size + 1)
             if member_index != active_member_index
         ]
+        if not opponents and population_size == 1:
+            opponents = [active_member_index]
 
         rng.shuffle(opponents)
 
@@ -2258,7 +2376,11 @@ def load_frozen_opponents(
     opponent_iteration: int,
     initial_weights: Path = SUPERVISED_INITIAL_WEIGHTS,
     tensorizer: BattleTensorizer = TENSORIZER,
+    population_size: int | None = None,
 ) -> dict[str, BattleModel | TransformerBattleModel]:
+    population_size = (
+        POPULATION_SIZE if population_size is None else population_size
+    )
     models: dict[str, BattleModel | TransformerBattleModel] = {}
 
     # At step 0 every population member is bit-for-bit identical. Load one GPU
@@ -2272,10 +2394,15 @@ def load_frozen_opponents(
         shared_initial_model.eval()
         shared_initial_model.requires_grad_(False)
 
-    for member_index in range(1, POPULATION_SIZE + 1):
-        if member_index == active_member_index:
-            continue
+    opponents = [
+        member_index
+        for member_index in range(1, population_size + 1)
+        if member_index != active_member_index
+    ]
+    if not opponents and population_size == 1:
+        opponents = [active_member_index]
 
+    for member_index in opponents:
         weights = member_weights_at_iteration(
             running_config=running_config,
             population_prefix=population_prefix,
@@ -2387,16 +2514,74 @@ def latest_completed_evaluation_before(
     return None
 
 
+def ensure_population_growth(
+    *,
+    round_start: int,
+    running_config: RunningConfig,
+    population_prefix: str,
+    population_size: int,
+    initial_weights: Path = SUPERVISED_INITIAL_WEIGHTS,
+) -> None:
+    if round_start <= INITIAL_STEP:
+        return
+    previous_size = population_size_at_step(round_start - STEPS_PER_ROUND)
+    if population_size <= previous_size:
+        return
+    for new_member_index in range(previous_size + 1, population_size + 1):
+        new_dir = member_checkpoint_dir(
+            running_config=running_config,
+            population_prefix=population_prefix,
+            member_index=new_member_index,
+        )
+        snapshot_path = new_dir / f"iteration_{round_start:05d}.pt"
+        latest_path = new_dir / "latest.pt"
+        if snapshot_path.is_file() and latest_path.is_file():
+            continue
+        parent_index = ((new_member_index - 1) % previous_size) + 1
+        parent_path = member_weights_at_iteration(
+            running_config=running_config,
+            population_prefix=population_prefix,
+            member_index=parent_index,
+            iteration=round_start,
+            initial_weights=initial_weights,
+        )
+        new_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(parent_path, snapshot_path)
+        shutil.copy2(parent_path, latest_path)
+        print(
+            f"Growing population: model {new_member_index:02d} cloned from "
+            f"model {parent_index:02d} at population step {round_start}"
+        )
+
+
 def infer_population_state(
     *, running_config: RunningConfig, population_prefix: str, eval_interval: int
 ) -> PopulationState:
+    schedule = normalized_population_schedule()
+    initial_size = schedule[0][1]
+    max_size = max(count for _, count in schedule)
+    present_members = [
+        member_index
+        for member_index in range(1, max_size + 1)
+        if (
+            member_checkpoint_dir(
+                running_config=running_config,
+                population_prefix=population_prefix,
+                member_index=member_index,
+            )
+            / "latest.pt"
+        ).is_file()
+    ]
+    inferred_members = sorted(
+        set(range(1, initial_size + 1)) | set(present_members)
+    )
     progresses = [
         member_progress_on_disk(
             running_config=running_config,
             population_prefix=population_prefix,
             member_index=member_index,
         )
-        for member_index in range(1, POPULATION_SIZE + 1)
+        for member_index in inferred_members
     ]
     iterations = [progress.iteration for progress in progresses]
     minimum = min(iterations)
@@ -2417,13 +2602,14 @@ def infer_population_state(
             not synchronized_eval_path.is_file()
             or load_json(synchronized_eval_path).get("complete") is not True
         ):
+            eval_round_start = max(INITIAL_STEP, minimum - STEPS_PER_ROUND)
             print(
                 "Reconstructed synchronized population state; resuming "
                 f"evaluation at step {minimum}."
             )
             return PopulationState(
-                round_start=max(INITIAL_STEP, minimum - STEPS_PER_ROUND),
-                current_member=POPULATION_SIZE + 1,
+                round_start=eval_round_start,
+                current_member=population_size_at_step(eval_round_start) + 1,
                 phase="eval",
                 eval_member=1,
             )
@@ -2433,8 +2619,22 @@ def infer_population_state(
         + ((minimum - INITIAL_STEP) // STEPS_PER_ROUND) * STEPS_PER_ROUND
     )
     target = min(round_start + STEPS_PER_ROUND, LAST_STEP)
+    active_size = population_size_at_step(round_start)
+    progress_by_member = {
+        member_index: progress
+        for member_index, progress in zip(
+            inferred_members, progresses, strict=True
+        )
+    }
 
-    for member_index, progress in enumerate(progresses, start=1):
+    for member_index in range(1, active_size + 1):
+        progress = progress_by_member.get(member_index)
+        if progress is None:
+            progress = member_progress_on_disk(
+                running_config=running_config,
+                population_prefix=population_prefix,
+                member_index=member_index,
+            )
         if progress.iteration < target:
             print(
                 "Reconstructed population state from checkpoints: "
@@ -2469,7 +2669,7 @@ def infer_population_state(
         )
         return PopulationState(
             round_start=max(INITIAL_STEP, completed_step - STEPS_PER_ROUND),
-            current_member=POPULATION_SIZE + 1,
+            current_member=population_size_at_step(round_start) + 1,
             phase="eval",
             eval_member=1,
         )
@@ -2798,9 +2998,13 @@ async def train_member_block(
     model_config: ModelConfig,
     tensorizer: BattleTensorizer,
     population_prefix: str,
+    population_size: int | None = None,
     population_config: PopulationConfig | None = None,
 ) -> None:
     population_config = population_config or DEFAULT_POPULATION_CONFIG
+    population_size = (
+        POPULATION_SIZE if population_size is None else population_size
+    )
     step_start = perf_counter()
     os.environ["SHOWDOWN_USE_REQUEST_STATE"] = "1"
     device = torch.device("cuda")
@@ -2832,6 +3036,7 @@ async def train_member_block(
         current_iteration=round_start,
         team_seed=training_config.team_seed,
         active_member_index=member_index,
+        population_size=population_size,
     )
     opponent_models = load_frozen_opponents(
         device=device,
@@ -2842,6 +3047,7 @@ async def train_member_block(
         opponent_iteration=round_start,
         initial_weights=population_config.initial_weights,
         tensorizer=tensorizer,
+        population_size=population_size,
     )
     historical_models = load_historical_opponents(
         device=device,
@@ -2936,6 +3142,7 @@ async def train_member_block(
                     phase_id=phase_id,
                     team_seed=training_config.team_seed,
                     historical_pool=historical_pool,
+                    population_size=population_size,
                 )
 
                 inference_broker.reset_stats()
@@ -3057,9 +3264,13 @@ async def train_member_recovery_updates(
     model_config: ModelConfig,
     tensorizer: BattleTensorizer,
     population_prefix: str,
+    population_size: int | None = None,
     population_config: PopulationConfig | None = None,
 ) -> None:
     population_config = population_config or DEFAULT_POPULATION_CONFIG
+    population_size = (
+        POPULATION_SIZE if population_size is None else population_size
+    )
     os.environ["SHOWDOWN_USE_REQUEST_STATE"] = "1"
     device = torch.device("cuda")
     checkpoint_dir = member_checkpoint_dir(
@@ -3092,6 +3303,7 @@ async def train_member_recovery_updates(
         current_iteration=round_start,
         team_seed=training_config.team_seed,
         active_member_index=member_index,
+        population_size=population_size,
     )
     opponent_models = load_frozen_opponents(
         device=device,
@@ -3102,6 +3314,7 @@ async def train_member_recovery_updates(
         opponent_iteration=round_start,
         initial_weights=population_config.initial_weights,
         tensorizer=tensorizer,
+        population_size=population_size,
     )
     historical_models = load_historical_opponents(
         device=device,
@@ -3192,6 +3405,7 @@ async def train_member_recovery_updates(
                     phase_id=phase_id,
                     team_seed=training_config.team_seed,
                     historical_pool=historical_pool,
+                    population_size=population_size,
                 )
 
                 inference_broker.reset_stats()
@@ -3326,9 +3540,13 @@ async def evaluate_member_at_step(
     tensorizer: BattleTensorizer,
     population_prefix: str,
     log_prefix: str,
+    population_size: int | None = None,
     population_config: PopulationConfig | None = None,
 ) -> dict:
     population_config = population_config or DEFAULT_POPULATION_CONFIG
+    population_size = (
+        POPULATION_SIZE if population_size is None else population_size
+    )
     os.environ["SHOWDOWN_USE_REQUEST_STATE"] = "0"
     device = torch.device("cuda")
     checkpoint_dir = member_checkpoint_dir(
@@ -3365,6 +3583,7 @@ async def evaluate_member_at_step(
         competitors_per_snapshot=(
             population_config.eval_competitor_history_per_snapshot
         ),
+        population_size=population_size,
     )
     historical_models = load_historical_opponents(
         device=device,
@@ -3586,18 +3805,24 @@ def previous_member_final_result(
 
 
 def prepare_recovery_decisions(
-    *, evaluation: dict, previous_eval: dict | None
+    *,
+    evaluation: dict,
+    previous_eval: dict | None,
+    population_size: int | None = None,
 ) -> list[int]:
+    population_size = (
+        POPULATION_SIZE if population_size is None else population_size
+    )
     members = evaluation["members"]
     initial_rates = [
         float(members[str(member_index)]["initial"]["win_rate"])
-        for member_index in range(1, POPULATION_SIZE + 1)
+        for member_index in range(1, population_size + 1)
     ]
     population_median = median(initial_rates)
     evaluation["population_median_initial_win_rate"] = population_median
     queue: list[int] = []
 
-    for member_index in range(1, POPULATION_SIZE + 1):
+    for member_index in range(1, population_size + 1):
         member_entry = members[str(member_index)]
         current = member_entry["initial"]
         previous = previous_member_final_result(previous_eval, member_index)
@@ -3677,15 +3902,23 @@ async def run_population(
     )
 
     while state.round_start < LAST_STEP:
+        population_size = population_size_at_step(state.round_start)
         target_step = min(state.round_start + STEPS_PER_ROUND, LAST_STEP)
 
         if state.phase == "train":
-            while state.current_member <= POPULATION_SIZE:
+            ensure_population_growth(
+                round_start=state.round_start,
+                running_config=running_config,
+                population_prefix=population_prefix,
+                population_size=population_size,
+                initial_weights=population_config.initial_weights,
+            )
+            while state.current_member <= population_size:
                 member_index = state.current_member
                 print()
                 print(
                     f"=== ROUND {state.round_start}->{target_step} "
-                    f"MODEL {member_index:02d}/{POPULATION_SIZE:02d} ==="
+                    f"MODEL {member_index:02d}/{population_size:02d} ==="
                 )
                 await train_member_block(
                     args=args,
@@ -3699,6 +3932,7 @@ async def run_population(
                     model_config=model_config,
                     tensorizer=tensorizer,
                     population_prefix=population_prefix,
+                    population_size=population_size,
                     population_config=population_config,
                 )
 
@@ -3749,7 +3983,7 @@ async def run_population(
                     "members": {},
                 }
 
-            while state.eval_member <= POPULATION_SIZE:
+            while state.eval_member <= population_size:
                 member_index = state.eval_member
                 member_key = str(member_index)
                 if (
@@ -3768,6 +4002,7 @@ async def run_population(
                         tensorizer=tensorizer,
                         population_prefix=population_prefix,
                         log_prefix="eval_initial",
+                        population_size=population_size,
                         population_config=population_config,
                     )
                     evaluation["members"].setdefault(member_key, {})[
@@ -3788,7 +4023,9 @@ async def run_population(
                 population_step=target_step,
             )
             recovery_queue = prepare_recovery_decisions(
-                evaluation=evaluation, previous_eval=previous_eval
+                evaluation=evaluation,
+                previous_eval=previous_eval,
+                population_size=population_size,
             )
             _atomic_write_json(eval_path, evaluation)
 
@@ -3870,6 +4107,7 @@ async def run_population(
                     model_config=model_config,
                     tensorizer=tensorizer,
                     population_prefix=population_prefix,
+                    population_size=population_size,
                     population_config=population_config,
                 )
 
@@ -3885,6 +4123,7 @@ async def run_population(
                     tensorizer=tensorizer,
                     population_prefix=population_prefix,
                     log_prefix="eval_recovery",
+                    population_size=population_size,
                     population_config=population_config,
                 )
                 previous = previous_member_final_result(

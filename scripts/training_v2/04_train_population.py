@@ -25,6 +25,31 @@ def nonnegative_int(value: str) -> int:
     return parsed
 
 
+def population_schedule(value: str) -> list[tuple[int, int]]:
+    schedule: list[tuple[int, int]] = []
+    for item in value.split(","):
+        if ":" not in item:
+            raise argparse.ArgumentTypeError(
+                "schedule entries must be step:size pairs"
+            )
+        step_text, size_text = item.split(":", 1)
+        try:
+            step = int(step_text)
+            size = int(size_text)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(
+                "schedule steps and sizes must be integers"
+            ) from exc
+        if step < 0 or size <= 0:
+            raise argparse.ArgumentTypeError(
+                "schedule steps must be nonnegative and sizes positive"
+            )
+        schedule.append((step, size))
+    if not schedule:
+        raise argparse.ArgumentTypeError("schedule must not be empty")
+    return schedule
+
+
 def root_path(value: Path) -> Path:
     return (
         (ROOT / value).resolve() if not value.is_absolute() else value.resolve()
@@ -59,6 +84,15 @@ def parse_args() -> argparse.Namespace:
 
     bounded = parser.add_argument_group("bounded population settings")
     bounded.add_argument("--population-size", type=positive_int)
+    bounded.add_argument(
+        "--population-schedule",
+        type=population_schedule,
+        help=(
+            "Population growth schedule as comma-separated step:size pairs, "
+            "for example 1000:1,3000:4. Steps align with --steps-per-round "
+            "from 1000"
+        ),
+    )
     bounded.add_argument("--steps-per-round", type=positive_int)
     bounded.add_argument(
         "--last-step",
@@ -106,8 +140,6 @@ def parse_args() -> argparse.Namespace:
         or Path(args.wandb_name).name != args.wandb_name
     ):
         parser.error("--population-prefix must be one filename, not a path")
-    if args.population_size is not None and args.population_size < 2:
-        parser.error("--population-size must be at least 2")
     if args.last_step is not None and args.last_step < 1000:
         parser.error("--last-step must be >= 1000 (the upstream initial step)")
     if (
@@ -145,6 +177,12 @@ def main() -> None:
     for name, value in bounded_settings.items():
         if value is not None:
             setattr(upstream, name, value)
+    if args.population_schedule is not None:
+        upstream.POPULATION_GROWTH_SCHEDULE = args.population_schedule
+        if args.population_size is None:
+            upstream.POPULATION_SIZE = max(
+                size for _, size in args.population_schedule
+            )
 
     if (
         upstream.LAST_STEP - upstream.INITIAL_STEP

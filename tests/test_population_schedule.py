@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -201,6 +202,87 @@ class PopulationHistoryTests(unittest.TestCase):
         self.assertEqual(state.round_start, 1000)
         self.assertEqual(state.current_member, 1)
         self.assertEqual(state.phase, "train")
+
+
+class PopulationGrowthTests(unittest.TestCase):
+    def test_single_member_scheduler_uses_self_and_history(self) -> None:
+        with patch.object(population, "POPULATION_SIZE", 1):
+            refs = population.make_historical_pool(
+                current_iteration=1020, team_seed=42, active_member_index=1
+            )
+            self.assertIn((1, 1020), refs)
+            self.assertIn((1, 1010), refs)
+            choices = population.make_opponent_schedule(
+                battles=40,
+                active_member_index=1,
+                phase_id=1,
+                team_seed=42,
+                historical_pool=[(1, 1000), (1, 1010)],
+            )
+        current = [
+            choice
+            for choice in choices
+            if choice.group == population.CURRENT_GROUP
+        ]
+        self.assertTrue(current)
+        self.assertEqual(
+            {choice.model_name for choice in current}, {"model_01"}
+        )
+
+    def test_growth_schedule_maps_member_join_steps(self) -> None:
+        schedule = [(1000, 1), (1010, 4)]
+        with (
+            patch.object(population, "POPULATION_GROWTH_SCHEDULE", schedule),
+            patch.object(population, "POPULATION_SIZE", 4),
+        ):
+            self.assertEqual(population.population_size_at_step(1000), 1)
+            self.assertEqual(population.population_size_at_step(1005), 1)
+            self.assertEqual(population.population_size_at_step(1010), 4)
+            self.assertEqual(
+                population.member_join_iterations(),
+                {1: 1000, 2: 1010, 3: 1010, 4: 1010},
+            )
+            refs = population.make_historical_pool(
+                current_iteration=1010, team_seed=42, active_member_index=2
+            )
+            self.assertIn((2, 1010), refs)
+
+    def test_growth_clones_parent_snapshot_for_new_members(self) -> None:
+        schedule = [(1000, 1), (1010, 4)]
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(population, "POPULATION_GROWTH_SCHEDULE", schedule),
+            patch.object(population, "POPULATION_SIZE", 4),
+        ):
+            running = replace(
+                population.RUNNING_CONFIG, checkpoint_dir=Path(directory)
+            )
+            parent_dir = population.member_checkpoint_dir(
+                running_config=running, population_prefix="run", member_index=1
+            )
+            parent_dir.mkdir(parents=True)
+            (parent_dir / "iteration_01010.pt").write_bytes(b"checkpoint-1")
+            (parent_dir / "latest.pt").write_bytes(b"checkpoint-1")
+            population.ensure_population_growth(
+                round_start=1010,
+                running_config=running,
+                population_prefix="run",
+                population_size=4,
+                initial_weights=Path(directory) / "unused.pt",
+            )
+            for member_index in (2, 3, 4):
+                member_dir = population.member_checkpoint_dir(
+                    running_config=running,
+                    population_prefix="run",
+                    member_index=member_index,
+                )
+                self.assertEqual(
+                    (member_dir / "iteration_01010.pt").read_bytes(),
+                    b"checkpoint-1",
+                )
+                self.assertEqual(
+                    (member_dir / "latest.pt").read_bytes(), b"checkpoint-1"
+                )
 
 
 class PopulationCheckpointSchemaTests(unittest.TestCase):

@@ -16,6 +16,7 @@ SCRIPT_DIR = ROOT / "scripts" / "training_v2"
 SCRIPT_NAMES = (
     "00_benchmark.py",
     "00_benchmark_interpolate.py",
+    "00_profile.py",
     "01_generate_data.py",
     "02_train_behavior_cloning.py",
     "03_warm_oracle_critic.py",
@@ -183,6 +184,26 @@ class TrainingV2ScriptTests(unittest.TestCase):
                 observed["names"],
                 ["001/iteration_01001.pt", "002/iteration_01001.pt"],
             )
+
+    def test_profile_records_events_and_summary(self) -> None:
+        script = load_script("00_profile.py")
+        profiler = script.Profile(script.UsageMonitor(sample_interval_ms=0))
+        profiler.push({"phase": "train", "member_index": 1})
+        profiler.record("stage", 0.5, {"phase_id": 7})
+        profiler.pop()
+        self.assertEqual(profiler.events[0]["event"], "stage")
+        self.assertEqual(profiler.events[0]["member_index"], 1)
+        self.assertEqual(profiler.events[0]["phase_id"], 7)
+        lines = script._summary_lines(profiler)
+        self.assertTrue(any("stage" in line for line in lines))
+
+    def test_population_schedule_parser(self) -> None:
+        script = load_script("04_train_population.py")
+        self.assertEqual(
+            script.population_schedule("1000:1,3000:4"), [(1000, 1), (3000, 4)]
+        )
+        with self.assertRaises(script.argparse.ArgumentTypeError):
+            script.population_schedule("1000")
 
     def test_benchmark_loads_explicit_configs_and_repeats(self) -> None:
         script = load_script("00_benchmark.py")

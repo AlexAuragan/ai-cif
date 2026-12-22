@@ -74,13 +74,13 @@ DEFAULT_SEARCH_SPACE: dict[str, dict[str, Any]] = {
 SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
     "running": {
         "workers": 16,
-        "threads": 1,
-        "battle_lanes": 15,
-        "gpu_batch_size": 128,
-        "gpu_batch_wait_ms": 2.0,
+        "threads": 3,
+        "battle_lanes": 3,
+        "gpu_batch_size": 192,
+        "gpu_batch_wait_ms": 1.776354,
     },
-    "training": {"rollout_battles": 1000},
-    "ppo": {"epochs": 4, "minibatch_size": 1024},
+    "training": {"rollout_battles": 96},
+    "ppo": {"epochs": 1, "minibatch_size": 352},
 }
 
 # Parameters that would break the bounded benchmark or per-trial isolation.

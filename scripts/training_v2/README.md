@@ -195,6 +195,39 @@ a random V2 checkpoint in its output directory so it can run before stages
 `--initial-weights <best.pt>` to measure the real checkpoint. This stage needs
 a CUDA/ROCm PyTorch device and the local SDK engine like stages 03–05.
 
+### 00b — Profile every step of a bounded stage-4 run
+
+```bash
+uv run --no-sync scripts/training_v2/00_profile.py
+```
+
+This runs one tiny stage-4 training pass (population size 2, two PPO updates
+per member) with the real trainer in-process and records timings for loader
+calls, opponent/model setup, rollout collection, PPO internals, checkpoint
+saves, and evaluation. Outputs in `benchmarks/profile_<timestamp>/`:
+
+- `events.csv` — every instrumented call with phase/member/step context and
+  per-event CPU/GPU usage
+- `steps.csv` — one row per PPO update with rollout, PPO, overhead, GPU broker
+  wait/gather/inference/dispatch split, training metrics, and per-step CPU/GPU
+  usage
+- `summary.txt` — aggregated event timings and per-step breakdown, including
+  mean CPU cores and GPU busy percentages per event
+- `run_info.json` — hardware/runtime metadata
+
+CPU/GPU usage is sampled around each event and step: process-tree CPU (including
+worker and Node children), system CPU from `/proc/stat`, AMD GPU busy/VRAM from
+`/sys/class/drm/card*/device/gpu_busy_percent` and `mem_info_vram_*` (auto-found,
+or pass `--gpu-sysfs`), and PyTorch CUDA memory per step. Use
+`--usage-sample-ms` to change the GPU sampling interval (default 100ms). If no
+GPU sysfs device is found, GPU utilization columns stay blank while CPU and
+torch memory metrics still work.
+
+Use `--iterations 3 --keep-checkpoints` to profile more updates or retain
+checkpoints. Add `--cprofile` for a Python function-level profile
+(`cprofile.pstats` + `cprofile.txt`). Extra stage-4 options can be passed with
+`--set-training`, `--set-ppo`, `--set-running`, `--set-model`, `--set-reward`.
+
 ### 01 — Generate a tiny complete dataset
 
 ```bash
@@ -318,6 +351,13 @@ evaluation. It disables history-heavy evaluation and recovery only for this
 plumbing check. The normal upstream target is step 10,000, with four members,
 10 steps per round, and recovery enabled. `TrainingConfig.iterations` does not
 control this population loop; `--last-step` is the explicit stopping boundary.
+
+A population of one is supported: the single member trains against a frozen
+snapshot of itself plus its own historical snapshot pool. To start smaller and
+grow later, pass a round-aligned schedule such as
+`--population-schedule 1000:1,3000:4`. At each growth boundary, new members are
+cloned from an existing member's round snapshot and begin training from that
+frontier. Keep the same schedule and prefix when resuming.
 
 **Prerequisites:** the same warmed checkpoint for every member, accelerator,
 and oracle-capable battle backend. The prefix must be one filename, not a relative or
