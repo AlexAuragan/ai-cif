@@ -51,19 +51,24 @@ ITERATION_RE = re.compile(
 )
 
 DEFAULT_SEARCH_SPACE: dict[str, dict[str, Any]] = {
-    "running.workers": {"type": "int", "min": 2, "max": 20},
-    "running.threads": {"type": "int", "min": 1, "max": 4},
-    "running.battle_lanes": {"type": "int", "min": 1, "max": 12},
-    "running.gpu_batch_size": {"type": "int", "min": 8, "max": 256, "step": 8},
-    "running.gpu_batch_wait_ms": {"type": "float", "min": 0.0, "max": 5.0},
+    "running.workers": {"type": "int", "min": 10, "max": 20},
+    "running.threads": {"type": "int", "min": 1, "max": 3},
+    "running.battle_lanes": {"type": "int", "min": 3, "max": 10},
+    "running.gpu_batch_size": {
+        "type": "int",
+        "min": 128,
+        "max": 256,
+        "step": 16,
+    },
+    "running.gpu_batch_wait_ms": {"type": "float", "min": 0.5, "max": 4.5},
     "training.rollout_battles": {
         "type": "int",
-        "min": 32,
+        "min": 64,
         "max": 128,
         "step": 32,
     },
-    "ppo.epochs": {"type": "int", "min": 1, "max": 4},
-    "ppo.minibatch_size": {"type": "int", "min": 32, "max": 1024, "step": 32},
+    "ppo.epochs": {"type": "int", "min": 1, "max": 3},
+    "ppo.minibatch_size": {"type": "int", "min": 128, "max": 384, "step": 32},
 }
 
 SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
