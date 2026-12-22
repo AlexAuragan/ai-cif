@@ -2848,6 +2848,14 @@ def init_wandb_run(
                 "ppo": asdict(ppo_config),
                 "reward": asdict(reward_config),
                 "population_size": POPULATION_SIZE,
+                "population_growth_schedule": [
+                    [int(step), int(size)]
+                    for step, size in normalized_population_schedule()
+                ],
+                "member_join_iterations": {
+                    str(member): int(step)
+                    for member, step in member_join_iterations().items()
+                },
                 "population_prefix": population_prefix,
                 "model_index": model_index,
                 "initial_step": INITIAL_STEP,
