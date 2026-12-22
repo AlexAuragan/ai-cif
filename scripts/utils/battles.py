@@ -409,6 +409,7 @@ class BattlePair:
         team_generator_1: BaseTeamGenerator | None = None,
         team_generator_2: BaseTeamGenerator | None = None,
         battle_index: int | None = None,
+        battle_seed: int | None = None,
     ) -> tuple[BattleResult, BattleResult]:
         if self.clients is not None:
             self.clients[0].combat_handler = handler_1
@@ -432,6 +433,7 @@ class BattlePair:
                 )
             )
         index = self.index if battle_index is None else battle_index
+        seed = self.seed if battle_seed is None else battle_seed
         self.index += 1
         async with asyncio.timeout(300):
             result = await simulator.run_battle(
@@ -441,7 +443,7 @@ class BattlePair:
                 p1_team=teams[0],
                 p2_team=teams[1],
                 request_state=self.request_state,
-                seed=self.seed,
+                seed=seed,
                 index=index,
                 log_manager=self.logger,
             )

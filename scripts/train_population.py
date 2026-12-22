@@ -223,6 +223,9 @@ HISTORICAL_POOL_SIZE = 10
 EVAL_BATTLES_PER_OPPONENT = 200
 EVAL_HISTORY_SNAPSHOT_LIMIT = 8
 EVAL_COMPETITOR_HISTORY_PER_SNAPSHOT = 1
+# Half the evaluation battles use a fixed local-engine seed/team pool that is
+# independent of the population step; the other half uses the per-step seed.
+EVAL_FIXED_FRACTION = 0.5
 
 # Recovery is intentionally conservative. A member must BOTH regress on the
 # common benchmark opponents versus its previous eval and sit below the current
@@ -253,6 +256,7 @@ class PopulationConfig:
     eval_competitor_history_per_snapshot: int = (
         EVAL_COMPETITOR_HISTORY_PER_SNAPSHOT
     )
+    eval_fixed_fraction: float = EVAL_FIXED_FRACTION
 
 
 DEFAULT_POPULATION_CONFIG = PopulationConfig()
@@ -263,6 +267,7 @@ def population_config_from_args(args: argparse.Namespace) -> PopulationConfig:
     initial_weights = getattr(args, "initial_weights", None)
     battles = getattr(args, "eval_battles_per_opponent", None)
     history_limit = getattr(args, "eval_history_snapshot_limit", None)
+    fixed_fraction = getattr(args, "eval_fixed_fraction", None)
 
     return PopulationConfig(
         initial_weights=(
@@ -277,6 +282,9 @@ def population_config_from_args(args: argparse.Namespace) -> PopulationConfig:
             EVAL_HISTORY_SNAPSHOT_LIMIT
             if history_limit is None
             else history_limit
+        ),
+        eval_fixed_fraction=(
+            EVAL_FIXED_FRACTION if fixed_fraction is None else fixed_fraction
         ),
     )
 
@@ -496,6 +504,41 @@ class OpponentChoice:
     group: str
     model_key: str | None
     model_name: str
+    battle_seed: int | None = None
+    battle_index: int | None = None
+
+
+def _assign_fixed_evaluation_battles(
+    choices: list[OpponentChoice], *, team_seed: int, fixed_fraction: float
+) -> list[OpponentChoice]:
+    counts: dict[str, int] = {}
+    for choice in choices:
+        counts[choice.group] = counts.get(choice.group, 0) + 1
+    fixed_counts = {
+        group: int(count * fixed_fraction) for group, count in counts.items()
+    }
+    seen: dict[str, int] = {group: 0 for group in counts}
+    result: list[OpponentChoice] = []
+    for choice in choices:
+        group = choice.group
+        index = seen[group]
+        seen[group] = index + 1
+        if index % 2 == 0 and index // 2 < fixed_counts[group]:
+            slot = index // 2
+            result.append(
+                OpponentChoice(
+                    group=choice.group,
+                    model_key=choice.model_key,
+                    model_name=choice.model_name,
+                    battle_seed=engine_seed(
+                        "fixed_evaluation", team_seed, group, slot
+                    ),
+                    battle_index=slot,
+                )
+            )
+        else:
+            result.append(choice)
+    return result
 
 
 def evaluation_history_choices(
@@ -596,6 +639,7 @@ def make_evaluation_opponent_schedule(
     competitors_per_snapshot: int = EVAL_COMPETITOR_HISTORY_PER_SNAPSHOT,
     population_size: int | None = None,
     join_iterations: dict[int, int] | None = None,
+    fixed_fraction: float = EVAL_FIXED_FRACTION,
 ) -> tuple[list[OpponentChoice], list[tuple[int, int]]]:
     history_choices, history_refs = evaluation_history_choices(
         active_member_index=active_member_index,
@@ -617,6 +661,10 @@ def make_evaluation_opponent_schedule(
         for _ in range(battles_per_opponent)
     ]
     choices.extend(history_choices)
+
+    choices = _assign_fixed_evaluation_battles(
+        choices, team_seed=team_seed, fixed_fraction=fixed_fraction
+    )
 
     # Use the same shuffle seed for every member at a given evaluation step so
     # the two fixed external benchmarks see identical schedule positions.
@@ -1131,6 +1179,9 @@ def validate_population_config(
     if config.eval_battles_per_opponent <= 0:
         raise ValueError("eval_battles_per_opponent must be positive")
 
+    if not 0.0 <= config.eval_fixed_fraction <= 1.0:
+        raise ValueError("eval_fixed_fraction must be between 0 and 1")
+
     if config.eval_history_snapshot_limit < 0:
         raise ValueError("eval_history_snapshot_limit must be non-negative")
 
@@ -1425,6 +1476,10 @@ async def evaluate(
     discarded_battles = 0
     by_group: dict[str, tuple[int, int, int]] = {}
     by_model: dict[str, tuple[int, int, int]] = {}
+    by_mode: dict[str, tuple[int, int, int]] = {
+        "fixed": (0, 0, 0),
+        "random": (0, 0, 0),
+    }
 
     progress = tqdm(
         opponent_choices,
@@ -1452,6 +1507,8 @@ async def evaluate(
                     fmt=fmt,
                     team_generator_1=team_generator_1,
                     team_generator_2=team_generator_2,
+                    battle_seed=choice.battle_seed,
+                    battle_index=choice.battle_index,
                 )
                 break
             except (
@@ -1498,13 +1555,23 @@ async def evaluate(
         by_group[choice.group] = (group_wins, group_losses, group_ties)
         by_model[choice.model_name] = (model_wins, model_losses, model_ties)
 
+        mode = "fixed" if choice.battle_seed is not None else "random"
+        mode_wins, mode_losses, mode_ties = by_mode[mode]
+        if outcome > 0:
+            mode_wins += 1
+        elif outcome < 0:
+            mode_losses += 1
+        else:
+            mode_ties += 1
+        by_mode[mode] = (mode_wins, mode_losses, mode_ties)
+
     if discarded_battles > 0:
         print(
             f"Discarded {discarded_battles} failed eval battles while "
             f"collecting {len(opponent_choices)} completed battles"
         )
 
-    return wins, losses, ties, by_group, by_model
+    return wins, losses, ties, by_group, by_model, by_mode
 
 
 async def _rollout_lane(
@@ -1709,6 +1776,7 @@ async def _evaluation_lane(
     int,
     dict[str, tuple[int, int, int]],
     dict[str, tuple[int, int, int]],
+    dict[str, tuple[int, int, int]],
 ]:
     slot_index = worker_index * battle_lanes + lane_index
     opponent_slot_index = active_slot_count + slot_index
@@ -1864,6 +1932,7 @@ def _evaluation_worker(
     int,
     dict[str, tuple[int, int, int]],
     dict[str, tuple[int, int, int]],
+    dict[str, tuple[int, int, int]],
 ]:
     return asyncio.run(
         _evaluation_worker_async(
@@ -1906,12 +1975,14 @@ def _merge_evaluation_results(
             int,
             dict[str, tuple[int, int, int]],
             dict[str, tuple[int, int, int]],
+            dict[str, tuple[int, int, int]],
         ]
     ],
 ) -> tuple[
     int,
     int,
     int,
+    dict[str, tuple[int, int, int]],
     dict[str, tuple[int, int, int]],
     dict[str, tuple[int, int, int]],
 ]:
@@ -1921,6 +1992,7 @@ def _merge_evaluation_results(
         sum(result[2] for result in results),
         _merge_count_maps([result[3] for result in results]),
         _merge_count_maps([result[4] for result in results]),
+        _merge_count_maps([result[5] for result in results]),
     )
 
 
@@ -2013,6 +2085,7 @@ async def evaluate_multiprocess(
     int,
     int,
     int,
+    dict[str, tuple[int, int, int]],
     dict[str, tuple[int, int, int]],
     dict[str, tuple[int, int, int]],
 ]:
@@ -3512,9 +3585,21 @@ def evaluation_to_dict(
     ties: int,
     by_group: dict[str, tuple[int, int, int]],
     by_model: dict[str, tuple[int, int, int]],
+    by_mode: dict[str, tuple[int, int, int]] | None = None,
     evaluation_seconds: float,
 ) -> dict:
     battles = wins + losses + ties
+    mode_payload: dict[str, dict[str, int | float]] = {}
+    for mode in ("fixed", "random"):
+        mode_wins, mode_losses, mode_ties = (by_mode or {}).get(mode, (0, 0, 0))
+        mode_battles = mode_wins + mode_losses + mode_ties
+        mode_payload[mode] = {
+            "wins": mode_wins,
+            "losses": mode_losses,
+            "ties": mode_ties,
+            "battles": mode_battles,
+            "win_rate": (mode_wins / mode_battles if mode_battles else 0.0),
+        }
     return {
         "wins": wins,
         "losses": losses,
@@ -3524,6 +3609,7 @@ def evaluation_to_dict(
         "seconds": evaluation_seconds,
         "by_group": {key: list(value) for key, value in by_group.items()},
         "by_model": {key: list(value) for key, value in by_model.items()},
+        "by_mode": mode_payload,
     }
 
 
@@ -3584,6 +3670,7 @@ async def evaluate_member_at_step(
             population_config.eval_competitor_history_per_snapshot
         ),
         population_size=population_size,
+        fixed_fraction=population_config.eval_fixed_fraction,
     )
     historical_models = load_historical_opponents(
         device=device,
@@ -3659,6 +3746,7 @@ async def evaluate_member_at_step(
             eval_ties,
             eval_by_group,
             eval_by_model,
+            eval_by_mode,
         ) = await evaluate_multiprocess(
             pool=pool,
             url=running_config.url,
@@ -3680,6 +3768,7 @@ async def evaluate_member_at_step(
             ties=eval_ties,
             by_group=eval_by_group,
             by_model=eval_by_model,
+            by_mode=eval_by_mode,
             evaluation_seconds=evaluation_seconds,
         )
 
@@ -3687,6 +3776,13 @@ async def evaluate_member_at_step(
             f"EVAL model={member_index:02d} population_step={population_step} "
             f"battles={result['battles']} win_rate={result['win_rate']:.1%}"
         )
+        for mode in ("fixed", "random"):
+            mode_stats = result["by_mode"][mode]
+            if mode_stats["battles"]:
+                print(
+                    f"  mode={mode} battles={mode_stats['battles']} "
+                    f"win_rate={mode_stats['win_rate']:.1%}"
+                )
         for group, counts in sorted(eval_by_group.items()):
             group_battles = sum(counts)
             print(
@@ -3707,6 +3803,32 @@ async def evaluate_member_at_step(
                 f"{log_prefix}/ties": eval_ties,
                 f"{log_prefix}/battles": result["battles"],
                 f"{log_prefix}/win_rate": result["win_rate"],
+                f"{log_prefix}/fixed/win_rate": result["by_mode"]["fixed"][
+                    "win_rate"
+                ],
+                f"{log_prefix}/fixed/wins": result["by_mode"]["fixed"]["wins"],
+                f"{log_prefix}/fixed/losses": result["by_mode"]["fixed"][
+                    "losses"
+                ],
+                f"{log_prefix}/fixed/ties": result["by_mode"]["fixed"]["ties"],
+                f"{log_prefix}/fixed/battles": result["by_mode"]["fixed"][
+                    "battles"
+                ],
+                f"{log_prefix}/random/win_rate": result["by_mode"]["random"][
+                    "win_rate"
+                ],
+                f"{log_prefix}/random/wins": result["by_mode"]["random"][
+                    "wins"
+                ],
+                f"{log_prefix}/random/losses": result["by_mode"]["random"][
+                    "losses"
+                ],
+                f"{log_prefix}/random/ties": result["by_mode"]["random"][
+                    "ties"
+                ],
+                f"{log_prefix}/random/battles": result["by_mode"]["random"][
+                    "battles"
+                ],
                 f"{log_prefix}/seconds": evaluation_seconds,
                 f"{log_prefix}/gpu_requests": eval_inference_stats.requests,
                 f"{log_prefix}/gpu_batches": eval_inference_stats.batches,
@@ -4221,6 +4343,15 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Completed battles per evaluation matchup "
             f"(default: {EVAL_BATTLES_PER_OPPONENT}; retries are additional)"
+        ),
+    )
+    parser.add_argument(
+        "--eval-fixed-fraction",
+        type=float,
+        default=None,
+        help=(
+            "Fraction of evaluation battles using fixed seeds/teams "
+            f"(default: {EVAL_FIXED_FRACTION})"
         ),
     )
     parser.add_argument("--no-wandb", action="store_true")

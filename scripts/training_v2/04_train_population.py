@@ -50,6 +50,16 @@ def population_schedule(value: str) -> list[tuple[int, int]]:
     return schedule
 
 
+def fraction(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number") from exc
+    if not 0.0 <= parsed <= 1.0:
+        raise argparse.ArgumentTypeError("must be between 0 and 1")
+    return parsed
+
+
 def root_path(value: Path) -> Path:
     return (
         (ROOT / value).resolve() if not value.is_absolute() else value.resolve()
@@ -81,6 +91,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--wandb-group")
     parser.add_argument("--eval-history-limit", type=nonnegative_int)
     parser.add_argument("--eval-battles-per-opponent", type=positive_int)
+    parser.add_argument(
+        "--eval-fixed-fraction",
+        type=fraction,
+        help=(
+            "Fraction of evaluation battles using fixed seeds/teams (default: 0.5)"
+        ),
+    )
 
     bounded = parser.add_argument_group("bounded population settings")
     bounded.add_argument("--population-size", type=positive_int)
@@ -210,6 +227,10 @@ def main() -> None:
     if args.eval_battles_per_opponent is not None:
         upstream_argv.extend(
             ("--eval-battles-per-opponent", str(args.eval_battles_per_opponent))
+        )
+    if args.eval_fixed_fraction is not None:
+        upstream_argv.extend(
+            ("--eval-fixed-fraction", str(args.eval_fixed_fraction))
         )
     for name in ("training", "ppo", "reward", "running", "model"):
         upstream_argv.append(f"--set-{name}")

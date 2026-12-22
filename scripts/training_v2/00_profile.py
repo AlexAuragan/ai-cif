@@ -2,8 +2,10 @@
 
 Runs the real stage-4 adapter in-process for a tiny number of PPO updates and
 records durations for setup, rollouts, PPO internals, checkpoint saves,
-evaluation and checkpoint serialization. Outputs per-event and per-step CSVs
-plus a printed summary. Use --cprofile for a function-level Python profile.
+evaluation and checkpoint serialization. Spawned rollout workers are also
+instrumented so operations inside collect_trajectories_multiprocess are
+reported. Outputs per-event and per-step CSVs plus a printed summary. Use
+--cprofile for a function-level Python profile.
 """
 
 from __future__ import annotations
@@ -53,6 +55,20 @@ EVENT_FIELDS = [
     "target_step",
     "population_step",
     *USAGE_FIELDS,
+]
+
+WORKER_EVENT_FIELDS = [
+    "event",
+    "calls",
+    "total_seconds",
+    "mean_ms",
+    "share_percent",
+    "phase",
+    "phase_id",
+    "member_index",
+    "round_start",
+    "target_step",
+    "population_step",
 ]
 
 STEP_FIELDS = [
@@ -512,6 +528,7 @@ class Profile:
     def __init__(self, usage: UsageMonitor) -> None:
         self.usage = usage
         self.events: list[dict[str, Any]] = []
+        self.worker_events: list[dict[str, Any]] = []
         self.steps: list[dict[str, Any]] = []
         self._context_stack: list[dict[str, Any]] = []
         self._pending_step_start: UsageSnapshot | None = None
@@ -671,6 +688,88 @@ def _wrap_async(
     setattr(module, name, wrapper)
 
 
+def _record_worker_profiles(profiler: Profile, kwargs: dict[str, Any]) -> None:
+    directory = kwargs.get("temporary_directory")
+    phase_id = kwargs.get("phase_id")
+    if directory is None or phase_id is None:
+        return
+
+    from scripts.utils import worker_profile
+
+    aggregated = worker_profile.read_and_remove_profiles(
+        Path(directory), int(phase_id)
+    )
+    if not aggregated:
+        return
+
+    context = profiler.context()
+    context.update(_details_from_kwargs(kwargs))
+    total_rollout = aggregated.get("worker.rollout_total", (0, 0.0))[1]
+
+    for event, (calls, seconds) in sorted(
+        aggregated.items(), key=lambda item: item[1][1], reverse=True
+    ):
+        row: dict[str, Any] = {field: "" for field in WORKER_EVENT_FIELDS}
+        for field in WORKER_EVENT_FIELDS:
+            if field in context:
+                row[field] = context[field]
+        row["event"] = event
+        row["calls"] = calls
+        row["total_seconds"] = round(seconds, 6)
+        row["mean_ms"] = round(1000.0 * seconds / calls, 3) if calls else None
+        row["share_percent"] = (
+            round(100.0 * seconds / total_rollout, 2)
+            if total_rollout > 0
+            else None
+        )
+        profiler.worker_events.append(row)
+
+
+def _wrap_collect(profiler: Profile, upstream: Any) -> None:
+    original = getattr(upstream, "collect_trajectories_multiprocess", None)
+    if original is None:
+        return
+
+    @functools.wraps(original)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        start_usage = profiler.usage.snapshot()
+        start = time.perf_counter()
+        try:
+            return await original(*args, **kwargs)
+        finally:
+            elapsed = time.perf_counter() - start
+            end_usage = profiler.usage.snapshot()
+            details = _details_from_kwargs(kwargs)
+            details.update(
+                profiler.usage.metrics_between(start_usage, end_usage)
+            )
+            profiler.record(
+                "train_population.collect_trajectories_multiprocess",
+                elapsed,
+                details,
+            )
+            _record_worker_profiles(profiler, kwargs)
+
+    upstream.collect_trajectories_multiprocess = wrapper
+
+
+def _instrument_process_pool(upstream: Any) -> None:
+    from scripts.utils import worker_profile
+
+    original = upstream.ProcessPoolExecutor
+
+    class InstrumentedProcessPoolExecutor(original):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            initializer = kwargs.get("initializer")
+            if initializer is not None:
+                initargs = tuple(kwargs.get("initargs") or ())
+                kwargs["initializer"] = worker_profile._composed_initializer
+                kwargs["initargs"] = (initializer, initargs)
+            super().__init__(*args, **kwargs)
+
+    upstream.ProcessPoolExecutor = InstrumentedProcessPoolExecutor
+
+
 def _instrument(upstream: Any, ppo_module: Any, usage: UsageMonitor) -> Profile:
     profiler = Profile(usage)
 
@@ -716,12 +815,7 @@ def _instrument(upstream: Any, ppo_module: Any, usage: UsageMonitor) -> Profile:
             "population_step": kwargs.get("population_step"),
         },
     )
-    _wrap_async(
-        profiler,
-        upstream,
-        "collect_trajectories_multiprocess",
-        "train_population.collect_trajectories_multiprocess",
-    )
+    _wrap_collect(profiler, upstream)
     _wrap_sync(profiler, upstream, "validate_population_config")
     _wrap_sync(profiler, upstream, "load_population_state")
     _wrap_sync(profiler, upstream, "save_population_state")
@@ -756,6 +850,7 @@ def _instrument(upstream: Any, ppo_module: Any, usage: UsageMonitor) -> Profile:
         return result
 
     upstream._training_log_data = log_data_wrapper
+    _instrument_process_pool(upstream)
     return profiler
 
 
@@ -829,6 +924,9 @@ def _summary_lines(profiler: Profile) -> list[str]:
             f"{_mean_text(usage['gpu_busy_max_percent']):>8}"
         )
 
+    if profiler.worker_events:
+        lines.extend(_worker_summary_lines(profiler))
+
     lines.append("")
     lines.append("Per-step timings:")
     for step in profiler.steps:
@@ -858,10 +956,50 @@ def _summary_lines(profiler: Profile) -> list[str]:
     return lines
 
 
+def _worker_summary_lines(profiler: Profile) -> list[str]:
+    by_event: dict[str, list[float]] = {}
+    for row in profiler.worker_events:
+        entry = by_event.setdefault(row["event"], [0, 0.0])
+        entry[0] += int(row["calls"])
+        entry[1] += float(row["total_seconds"])
+
+    total_rollout = by_event.get("worker.rollout_total", [0, 0.0])[1]
+    lines = [""]
+    lines.append(
+        "Worker-side timings (inside collect_trajectories_multiprocess, "
+        "aggregated across workers; mean is per operation call):"
+    )
+    lines.append(
+        f"{'event':<55} {'calls':>8} {'total_s':>10} "
+        f"{'mean_ms':>9} {'share%':>8}"
+    )
+    for event, (calls, seconds) in sorted(
+        by_event.items(), key=lambda item: item[1][1], reverse=True
+    ):
+        mean_ms = 1000.0 * seconds / calls if calls else 0.0
+        share = 100.0 * seconds / total_rollout if total_rollout > 0 else 0.0
+        lines.append(
+            f"{event:<55} {int(calls):>8} {seconds:>10.3f} "
+            f"{mean_ms:>9.3f} {share:>8.2f}"
+        )
+    lines.append(
+        "note: worker.node_rpc combines Node simulator execution and "
+        "Python<->Node IPC; worker.battle_feed is protocol parsing plus "
+        "state updates; action_masking is derived as select_total minus "
+        "vectorization and inference time."
+    )
+    return lines
+
+
 def _write_reports(
     profiler: Profile, output_dir: Path, *, error: str | None
 ) -> None:
     _write_csv(output_dir / "events.csv", EVENT_FIELDS, profiler.events)
+    _write_csv(
+        output_dir / "worker_events.csv",
+        WORKER_EVENT_FIELDS,
+        profiler.worker_events,
+    )
     _write_csv(output_dir / "steps.csv", STEP_FIELDS, profiler.steps)
     lines = _summary_lines(profiler)
     if error:

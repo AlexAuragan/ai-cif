@@ -37,6 +37,13 @@ command construction is involved.
    10 references. Evaluation history defaults to at most 8 recent ages and one
    competitor per age, plus the fixed baseline/heuristic opponents. Those are
    bounds on model/history counts, not a promise that evaluation is quick.
+   Evaluation battles are split 50/50 between a fixed local-engine seed/team
+   pool (independent of the population step, derived from `team_seed`, opponent
+   group and fixed slot) and per-step random seeds. Use
+   `--eval-fixed-fraction 0.5` to adjust the split. Evaluation JSON includes
+   `by_mode` and W&B logs separate `{log_prefix}/fixed/win_rate` and
+   `{log_prefix}/random/win_rate` (plus wins/losses/ties/battles) so fixed
+   benchmark progress is readable separately from random-match variance.
 6. **A public value signal:** with oracle observations, PPO trains the selected
    privileged value estimate for advantage estimation and also applies
    `public_value_loss` to the public value head. The public signal remains
@@ -208,11 +215,17 @@ saves, and evaluation. Outputs in `benchmarks/profile_<timestamp>/`:
 
 - `events.csv` — every instrumented call with phase/member/step context and
   per-event CPU/GPU usage
+- `worker_events.csv` — worker-side timings inside
+  `collect_trajectories_multiprocess` (state vectorization, oracle features,
+  Node RPC, protocol parsing/state updates, inference serialization/wait,
+  action masking, worker/simulator startup, battle/rollout totals), aggregated
+  per collect call across workers
 - `steps.csv` — one row per PPO update with rollout, PPO, overhead, GPU broker
   wait/gather/inference/dispatch split, training metrics, and per-step CPU/GPU
   usage
-- `summary.txt` — aggregated event timings and per-step breakdown, including
-  mean CPU cores and GPU busy percentages per event
+- `summary.txt` — aggregated event timings, a worker-side timing table, and
+  per-step breakdown, including mean CPU cores and GPU busy percentages per
+  event
 - `run_info.json` — hardware/runtime metadata
 
 CPU/GPU usage is sampled around each event and step: process-tree CPU (including

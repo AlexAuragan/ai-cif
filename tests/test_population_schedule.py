@@ -182,6 +182,79 @@ class PopulationHistoryTests(unittest.TestCase):
 
         self.assertEqual(fixed_positions(1), fixed_positions(4))
 
+    def test_evaluation_splits_fixed_and_random_battles(self) -> None:
+        choices_a, _ = population.make_evaluation_opponent_schedule(
+            active_member_index=1,
+            population_step=1000,
+            phase_id=1,
+            team_seed=42,
+            battles_per_opponent=4,
+            history_snapshot_limit=0,
+        )
+        fixed_a = [choice for choice in choices_a if choice.battle_seed]
+        random_a = [choice for choice in choices_a if not choice.battle_seed]
+        self.assertEqual(len(fixed_a), 4)
+        self.assertEqual(len(random_a), 4)
+        self.assertTrue(
+            all(choice.battle_index is not None for choice in fixed_a)
+        )
+
+        choices_b, _ = population.make_evaluation_opponent_schedule(
+            active_member_index=2,
+            population_step=1050,
+            phase_id=2,
+            team_seed=42,
+            battles_per_opponent=4,
+            history_snapshot_limit=0,
+        )
+        fixed_b = {
+            (
+                choice.group,
+                choice.model_name,
+                choice.battle_seed,
+                choice.battle_index,
+            )
+            for choice in choices_b
+            if choice.battle_seed
+        }
+        self.assertEqual(
+            {
+                (
+                    choice.group,
+                    choice.model_name,
+                    choice.battle_seed,
+                    choice.battle_index,
+                )
+                for choice in fixed_a
+            },
+            fixed_b,
+        )
+
+        choices_c, _ = population.make_evaluation_opponent_schedule(
+            active_member_index=1,
+            population_step=1000,
+            phase_id=1,
+            team_seed=42,
+            battles_per_opponent=4,
+            history_snapshot_limit=0,
+            fixed_fraction=0.0,
+        )
+        self.assertTrue(all(choice.battle_seed is None for choice in choices_c))
+
+    def test_evaluation_to_dict_exposes_fixed_and_random_scores(self) -> None:
+        result = population.evaluation_to_dict(
+            wins=6,
+            losses=2,
+            ties=0,
+            by_group={population.BASELINE_GROUP: (6, 2, 0)},
+            by_model={population.BASELINE_GROUP: (6, 2, 0)},
+            by_mode={"fixed": (3, 1, 0), "random": (3, 1, 0)},
+            evaluation_seconds=1.0,
+        )
+        self.assertEqual(result["by_mode"]["fixed"]["win_rate"], 0.75)
+        self.assertEqual(result["by_mode"]["random"]["battles"], 4)
+        self.assertEqual(result["by_mode"]["random"]["wins"], 3)
+
     def test_state_inference_uses_initial_step_as_round_anchor(self) -> None:
         progress = population.MemberProgress(
             iteration=1000, ppo_updates_total=0, recovery_updates_total=0
