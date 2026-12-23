@@ -2,8 +2,11 @@
 
 import argparse
 import asyncio
+import json
 import os
 import sys
+import traceback
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -172,8 +175,63 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
+def _load_dotenv() -> None:
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        return
+    load_dotenv(ROOT / ".env")
+
+
+def _notify_discord(message: str) -> None:
+    webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+    if not webhook_url:
+        return
+
+    payload = json.dumps({"content": message[:2000]}).encode()
+    try:
+        request = urllib.request.Request(
+            webhook_url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=10):
+            pass
+    except (OSError, ValueError) as error:
+        print(f"Discord notification failed: {error!r}", file=sys.stderr)
+
+
+def _failure_message(*, prefix: str, error: BaseException) -> str:
+    detail = "".join(
+        traceback.format_exception(type(error), error, error.__traceback__)
+    )
+    error_text = f"{type(error).__name__}: {error}"[:400]
+    header = f"Training population {prefix!r} failed: {error_text}\n"
+    fence = "```"
+    room = max(0, 2000 - len(header) - 8)
+    excerpt = detail[-room:].strip() if room else ""
+    return f"{header}{fence}\n{excerpt}\n{fence}"
+
+
 def main() -> None:
     args = parse_args()
+
+    _load_dotenv()
+
+    try:
+        _run(args)
+    except KeyboardInterrupt:
+        print("Interrupted; skipping Discord notification.", file=sys.stderr)
+        raise
+    except BaseException as error:
+        _notify_discord(_failure_message(prefix=args.wandb_name, error=error))
+        raise
+    else:
+        _notify_discord(f"Training population {args.wandb_name!r} completed.")
+
+
+def _run(args: argparse.Namespace) -> None:
     os.environ["AI_CIF_BATTLE_BACKEND"] = args.backend
     os.chdir(ROOT)
 
