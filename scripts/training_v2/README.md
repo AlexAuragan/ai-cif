@@ -451,6 +451,27 @@ Neural labels include stable relative paths and a file-hash prefix, so modified
 weights do not silently reuse old rows. Keep score files separate when a
 different comparison is clearer.
 
+Evaluation itself does not write to W&B; it only writes the score CSV. Use the
+optional sidecar below if you want the results in W&B.
+
+### 06 — Log a finished evaluation to W&B (optional sidecar)
+
+`scripts/eval_gpu.py` and `05_evaluate_population.py` stay W&B-free and
+resumable. Once a score CSV is complete, publish it to W&B with:
+
+```bash
+uv run --no-sync scripts/training_v2/06_log_evaluation_to_wandb.py \
+  --scores experiments/run-1000/scores.csv
+```
+
+This reads the CSV, aggregates each checkpoint against the four built-in
+policies and the other checkpoints, and logs one series per population member
+with `iteration` as the x-axis, so snapshots taken every 500 iterations compare
+directly. It also logs a detail table with the per-matchup breakdown. Use
+`--dry-run` to print the summary without logging, and `--wandb-name`,
+`--wandb-group`, `--wandb-project`/`--wandb-entity` to control the run. The
+logger never runs battles and does not need a GPU.
+
 ## Checkpoint compatibility and clean handoffs
 
 - Use the stage-1 generator in this directory, not the older JSONL recorder,

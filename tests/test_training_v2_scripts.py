@@ -22,6 +22,7 @@ SCRIPT_NAMES = (
     "03_warm_oracle_critic.py",
     "04_train_population.py",
     "05_evaluate_population.py",
+    "06_log_evaluation_to_wandb.py",
 )
 
 
@@ -344,6 +345,75 @@ class TrainingV2ScriptTests(unittest.TestCase):
         for config in configs:
             self.assertTrue(6 <= config["running.workers"] <= 10)
             self.assertTrue(1 <= config["running.threads"] <= 4)
+
+    def test_evaluation_logger_summarizes_score_csv(self) -> None:
+        script = load_script("06_log_evaluation_to_wandb.py")
+        with tempfile.TemporaryDirectory() as directory:
+            scores = Path(directory) / "scores.csv"
+            m1_1500 = "/checkpoints/run-1000-1/iteration_01500@aaaa1111"
+            m1_2000 = "/checkpoints/run-1000-1/iteration_02000@aaaa2222"
+            m2_1500 = "/checkpoints/run-1000-2/iteration_01500@bbbb3333"
+            lines = [",".join(script.CSV_COLUMNS)]
+
+            def add(model_1, model_2, wins, losses, ties):
+                lines.append(
+                    "gen4randombattle,"
+                    f"{model_1},{model_2},0.5,0.001,"
+                    f"{wins + losses + ties},{wins},{losses},{ties}"
+                )
+
+            for heuristic in script.BUILTIN_OPPONENTS:
+                # model_1 is the heuristic, so model_2's tally flips the result.
+                add(heuristic, m1_1500, 35, 60, 5)
+                add(heuristic, m2_1500, 40, 55, 5)
+            add(m1_1500, m1_2000, 50, 45, 5)
+            add(m1_1500, m2_1500, 45, 50, 5)
+            scores.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            rows = script.load_score_rows(scores)
+            summary = script.summarize(rows)
+            self.assertEqual(len(summary.models()), 3)
+
+            # 4 built-ins x 100 battles each; the model won 60 and tied 5
+            # per 100, so its score rate is (60 + 0.5 * 5) / 100 = 0.625.
+            heuristics = summary.tally(m1_1500, script.VS_HEURISTICS)
+            self.assertIsNotNone(heuristics)
+            self.assertEqual(heuristics.battles, 400)
+            self.assertAlmostEqual(heuristics.winrate, 0.625)
+
+            # m1@2000 beat m1@1500 45-50-5, so m1@2000 scores
+            # (45 + 0.5 * 5) / 100 = 0.475 against that checkpoint.
+            checkpoints_m1_2000 = summary.tally(m1_2000, script.VS_CHECKPOINTS)
+            self.assertEqual(checkpoints_m1_2000.battles, 100)
+            self.assertAlmostEqual(checkpoints_m1_2000.winrate, 0.475)
+
+            history = dict(summary.history_rows())
+            self.assertEqual(sorted(history), [1500, 2000])
+            self.assertIn(
+                "eval/run-1000-1/win_rate_vs_SimpleHeuristics", history[1500]
+            )
+            self.assertAlmostEqual(
+                history[1500]["eval/run-1000-1/win_rate_vs_SimpleHeuristics"],
+                0.625,
+            )
+            self.assertAlmostEqual(
+                history[1500]["eval/run-1000-1/win_rate_vs_heuristics"], 0.625
+            )
+            self.assertAlmostEqual(
+                history[1500]["eval/run-1000-2/win_rate_vs_heuristics"], 0.575
+            )
+
+    def test_evaluation_logger_rejects_inconsistent_csv(self) -> None:
+        script = load_script("06_log_evaluation_to_wandb.py")
+        with tempfile.TemporaryDirectory() as directory:
+            scores = Path(directory) / "scores.csv"
+            scores.write_text(
+                ",".join(script.CSV_COLUMNS)
+                + "\ngen4randombattle,random,model@x,0.5,0.0,10,9,0,0\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                script.load_score_rows(scores)
 
     def test_setuptools_discovers_nested_packages(self) -> None:
         from setuptools import find_namespace_packages
