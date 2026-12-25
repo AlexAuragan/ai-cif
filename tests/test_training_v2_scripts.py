@@ -403,6 +403,54 @@ class TrainingV2ScriptTests(unittest.TestCase):
                 history[1500]["eval/run-1000-2/win_rate_vs_heuristics"], 0.575
             )
 
+            # Agent vs its own history: m1@1500 vs m1@2000 only, 0.525 for
+            # m1@1500 and 0.475 for m1@2000.
+            own_1500 = summary.tally(m1_1500, script.VS_OWN_HISTORY)
+            self.assertEqual(own_1500.battles, 100)
+            self.assertAlmostEqual(own_1500.winrate, 0.525)
+            self.assertIsNone(summary.tally(m1_1500, script.VS_OWN_OLDER))
+            older_2000 = summary.tally(m1_2000, script.VS_OWN_OLDER)
+            self.assertEqual(older_2000.battles, 100)
+            self.assertAlmostEqual(older_2000.winrate, 0.475)
+            newer_1500 = summary.tally(m1_1500, script.VS_OWN_NEWER)
+            self.assertEqual(newer_1500.battles, 100)
+            self.assertAlmostEqual(newer_1500.winrate, 0.525)
+
+            # Agent vs other members: m1@1500 beat m2@1500 45-50-5, so
+            # m1@1500 scores (45 + 0.5 * 5) / 100 = 0.475.
+            other_1500 = summary.tally(m1_1500, script.VS_OTHER_MEMBERS)
+            self.assertEqual(other_1500.battles, 100)
+            self.assertAlmostEqual(other_1500.winrate, 0.475)
+
+            self.assertIn(
+                "eval/run-1000-1/win_rate_vs_own_history", history[1500]
+            )
+            self.assertAlmostEqual(
+                history[1500]["eval/run-1000-1/win_rate_vs_other_members"],
+                0.475,
+            )
+            self.assertAlmostEqual(
+                history[1500]["eval/run-1000-1/win_rate_vs_checkpoints"], 0.5
+            )
+
+            # The detail table exposes the individual checkpoint matchups too.
+            checkpoint_rows = [
+                row for row in summary.detail_rows() if row[4] == "checkpoint"
+            ]
+            self.assertEqual(len(checkpoint_rows), 4)
+            self.assertTrue(
+                any(
+                    row[0] == "run-1000-1"
+                    and row[2] == 1500
+                    and row[5] == "run-1000-1@2000"
+                    and row[6] == 100
+                    and abs(row[7] - 0.525) < 1e-9
+                    and row[10] == "run-1000-1"
+                    and row[11] == 2000
+                    for row in checkpoint_rows
+                )
+            )
+
     def test_evaluation_logger_rejects_inconsistent_csv(self) -> None:
         script = load_script("06_log_evaluation_to_wandb.py")
         with tempfile.TemporaryDirectory() as directory:

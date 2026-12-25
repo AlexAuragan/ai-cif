@@ -465,12 +465,26 @@ uv run --no-sync scripts/training_v2/06_log_evaluation_to_wandb.py \
 ```
 
 This reads the CSV, aggregates each checkpoint against the four built-in
-policies and the other checkpoints, and logs one series per population member
-with `iteration` as the x-axis, so snapshots taken every 500 iterations compare
-directly. It also logs a detail table with the per-matchup breakdown. Use
-`--dry-run` to print the summary without logging, and `--wandb-name`,
-`--wandb-group`, `--wandb-project`/`--wandb-entity` to control the run. The
-logger never runs battles and does not need a GPU.
+policies and against the other checkpoints, and logs one series per population
+member with `iteration` as the x-axis, so snapshots taken every 500 iterations
+compare directly. The logged metrics include:
+
+- `win_rate_vs_<policy>` for `random`, `MaxBasePower`, `SimpleHeuristics`,
+  `BetterHeuristics`, plus `win_rate_vs_heuristics` (all four combined).
+- `win_rate_vs_checkpoints` (all neural opponents combined), split by
+  relationship: `win_rate_vs_own_history` (same member, other iteration),
+  `win_rate_vs_own_older`, `win_rate_vs_own_newer`, and
+  `win_rate_vs_other_members` (other population members).
+- A detail table (`evaluation/details`) with one row per checkpoint matchup,
+  including the opponent's member, iteration, and checkpoint path, so you can
+  inspect agent-vs-agent results directly.
+
+The logger logs with the population iteration as the W&B step and registers
+every metric explicitly against `iteration` (`define_metric`), because the
+self-hosted server does not expand metric globs. Use `--dry-run` to print the
+summary without logging, and `--wandb-name`, `--wandb-group`,
+`--wandb-project`/`--wandb-entity` to control the run. The logger never runs
+battles and does not need a GPU.
 
 ## Checkpoint compatibility and clean handoffs
 

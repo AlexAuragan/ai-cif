@@ -5,6 +5,10 @@ their only output is the score CSV. This sidecar reads that CSV and publishes
 it to W&B, with per-checkpoint series indexed by population iteration so
 snapshots taken every N iterations can be compared in one chart.
 
+It also logs the checkpoint-vs-checkpoint breakdown (an agent against its own
+older/newer snapshots and against other population members) in a detail table,
+plus aggregate win rates vs the built-in policies.
+
 Usage:
     uv run --no-sync scripts/training_v2/06_log_evaluation_to_wandb.py \
       --scores experiments/run-1000/scores.csv
@@ -46,6 +50,10 @@ CSV_COLUMNS = (
 
 VS_HEURISTICS = "vs_heuristics"
 VS_CHECKPOINTS = "vs_checkpoints"
+VS_OWN_HISTORY = "vs_own_history"
+VS_OWN_OLDER = "vs_own_older"
+VS_OWN_NEWER = "vs_own_newer"
+VS_OTHER_MEMBERS = "vs_other_members"
 
 _LABEL_SANITIZE = re.compile(r"[^A-Za-z0-9_.-]+")
 
@@ -193,11 +201,16 @@ class EvaluationSummary:
     """Per-checkpoint aggregate results extracted from a score CSV."""
 
     participants: dict[str, Participant] = field(default_factory=dict)
-    # key: (label, opponent_name or VS_HEURISTICS/VS_CHECKPOINTS)
+    # key: (label, opponent_name or aggregate name)
     tallies: dict[tuple[str, str], Tally] = field(default_factory=dict)
+    # key: (label, opponent_label) for checkpoint-vs-checkpoint detail
+    pairwise: dict[tuple[str, str], Tally] = field(default_factory=dict)
 
     def add(self, label: str, opponent: str, tally: Tally) -> None:
         self.tallies.setdefault((label, opponent), Tally()).add(tally)
+
+    def add_pair(self, label: str, opponent: str, tally: Tally) -> None:
+        self.pairwise.setdefault((label, opponent), Tally()).add(tally)
 
     def models(self) -> list[Participant]:
         return [
@@ -260,16 +273,28 @@ class EvaluationSummary:
 
             heuristics = self.tally(participant.label, VS_HEURISTICS)
             if heuristics is not None and heuristics.battles > 0:
-                total_battles += heuristics.battles
                 row[f"eval/{series}/win_rate_vs_heuristics"] = (
                     heuristics.winrate
                 )
 
             checkpoints = self.tally(participant.label, VS_CHECKPOINTS)
             if checkpoints is not None and checkpoints.battles > 0:
+                total_battles += checkpoints.battles
                 row[f"eval/{series}/win_rate_vs_checkpoints"] = (
                     checkpoints.winrate
                 )
+
+            for aggregate, metric in (
+                (VS_OWN_HISTORY, "win_rate_vs_own_history"),
+                (VS_OWN_OLDER, "win_rate_vs_own_older"),
+                (VS_OWN_NEWER, "win_rate_vs_own_newer"),
+                (VS_OTHER_MEMBERS, "win_rate_vs_other_members"),
+            ):
+                tally = self.tally(participant.label, aggregate)
+                if tally is None or tally.battles == 0:
+                    continue
+                row[f"eval/{series}/{metric}"] = tally.winrate
+                row[f"eval/{series}/std_error_{metric}"] = tally.standard_error
 
             row[f"eval/{series}/battles"] = float(total_battles)
 
@@ -278,18 +303,49 @@ class EvaluationSummary:
     def detail_rows(self) -> list[list[object]]:
         rows: list[list[object]] = []
         names = self.member_series_names()
+        participants = {p.label: p for p in self.models()}
         for participant in self.models():
             series = names.get(participant.label, participant.member)
-            entries: list[tuple[str, str, Tally]] = []
+            entries: list[tuple[str, str, Tally, Participant | None]] = []
             for opponent in BUILTIN_OPPONENTS:
                 tally = self.tally(participant.label, opponent)
                 if tally is not None and tally.battles:
-                    entries.append(("builtin", opponent, tally))
-            for aggregate in (VS_HEURISTICS, VS_CHECKPOINTS):
+                    entries.append(("builtin", opponent, tally, None))
+            for aggregate in (
+                VS_HEURISTICS,
+                VS_CHECKPOINTS,
+                VS_OWN_HISTORY,
+                VS_OWN_OLDER,
+                VS_OWN_NEWER,
+                VS_OTHER_MEMBERS,
+            ):
                 tally = self.tally(participant.label, aggregate)
                 if tally is not None and tally.battles:
-                    entries.append(("aggregate", aggregate, tally))
-            for kind, opponent, tally in entries:
+                    entries.append(("aggregate", aggregate, tally, None))
+            for (label, opponent_label), tally in sorted(self.pairwise.items()):
+                if label != participant.label or tally.battles == 0:
+                    continue
+                opponent_participant = participants.get(opponent_label)
+                opponent_series = names.get(
+                    opponent_label,
+                    opponent_participant.member
+                    if opponent_participant
+                    else opponent_label,
+                )
+                opponent_display = opponent_series
+                if opponent_participant and opponent_participant.iteration:
+                    opponent_display = (
+                        f"{opponent_series}@{opponent_participant.iteration}"
+                    )
+                entries.append(
+                    (
+                        "checkpoint",
+                        opponent_display,
+                        tally,
+                        opponent_participant,
+                    )
+                )
+            for kind, opponent, tally, opponent_participant in entries:
                 rows.append(
                     [
                         series,
@@ -302,6 +358,15 @@ class EvaluationSummary:
                         tally.winrate,
                         tally.standard_error,
                         participant.checkpoint,
+                        opponent_participant.member
+                        if opponent_participant
+                        else None,
+                        opponent_participant.iteration
+                        if opponent_participant
+                        else None,
+                        opponent_participant.checkpoint
+                        if opponent_participant
+                        else None,
                     ]
                 )
         return rows
@@ -325,19 +390,32 @@ def summarize(rows: list[ScoreRow]) -> EvaluationSummary:
         first_tally = Tally(wins=row.wins, losses=row.losses, ties=row.ties)
         second_tally = Tally(wins=row.losses, losses=row.wins, ties=row.ties)
 
-        if not first.is_builtin:
-            if second.is_builtin:
-                summary.add(first.label, second.label, first_tally)
-                summary.add(first.label, VS_HEURISTICS, first_tally)
+        def classify(
+            model: Participant, opponent: Participant, tally: Tally
+        ) -> None:
+            if opponent.is_builtin:
+                summary.add(model.label, opponent.label, tally)
+                summary.add(model.label, VS_HEURISTICS, tally)
+                return
+            summary.add(model.label, VS_CHECKPOINTS, tally)
+            summary.add_pair(model.label, opponent.label, tally)
+            if model.member == opponent.member:
+                summary.add(model.label, VS_OWN_HISTORY, tally)
+                if (
+                    model.iteration is not None
+                    and opponent.iteration is not None
+                ):
+                    if opponent.iteration < model.iteration:
+                        summary.add(model.label, VS_OWN_OLDER, tally)
+                    elif opponent.iteration > model.iteration:
+                        summary.add(model.label, VS_OWN_NEWER, tally)
             else:
-                summary.add(first.label, VS_CHECKPOINTS, first_tally)
+                summary.add(model.label, VS_OTHER_MEMBERS, tally)
 
+        if not first.is_builtin:
+            classify(first, second, first_tally)
         if not second.is_builtin:
-            if first.is_builtin:
-                summary.add(second.label, first.label, second_tally)
-                summary.add(second.label, VS_HEURISTICS, second_tally)
-            else:
-                summary.add(second.label, VS_CHECKPOINTS, second_tally)
+            classify(second, first, second_tally)
 
     return summary
 
@@ -348,7 +426,7 @@ def format_text_summary(summary: EvaluationSummary) -> str:
     lines = [f"Checkpoints: {len(models)}"]
     lines.append(
         f"{'series':24s} {'step':>6s} {'vs_heur':>8s} {'vs_ckpts':>8s} "
-        f"{'battles':>8s}"
+        f"{'own_hist':>8s} {'other':>8s} {'battles':>8s}"
     )
     iterated = sorted(
         summary.iterated_models(),
@@ -358,14 +436,19 @@ def format_text_summary(summary: EvaluationSummary) -> str:
         series = names[participant.label]
         heuristics = summary.tally(participant.label, VS_HEURISTICS)
         checkpoints = summary.tally(participant.label, VS_CHECKPOINTS)
+        own_history = summary.tally(participant.label, VS_OWN_HISTORY)
+        other_members = summary.tally(participant.label, VS_OTHER_MEMBERS)
         battles = (heuristics.battles if heuristics else 0) + (
             checkpoints.battles if checkpoints else 0
         )
         heur_text = f"{heuristics.winrate:.3f}" if heuristics else "n/a"
         ckpt_text = f"{checkpoints.winrate:.3f}" if checkpoints else "n/a"
+        own_text = f"{own_history.winrate:.3f}" if own_history else "n/a"
+        other_text = f"{other_members.winrate:.3f}" if other_members else "n/a"
         lines.append(
             f"{series:24s} {participant.iteration!s:>6s} {heur_text:>8s} "
-            f"{ckpt_text:>8s} {battles:>8d}"
+            f"{ckpt_text:>8s} {own_text:>8s} {other_text:>8s} "
+            f"{battles:>8d}"
         )
     return "\n".join(lines)
 
@@ -404,11 +487,14 @@ def log_to_wandb(
         },
     )
     wandb.define_metric("iteration")
-    wandb.define_metric("eval/*", step_metric="iteration")
-
     history = summary.history_rows()
-    for iteration, metrics in history:
-        wandb.log({"iteration": iteration, **metrics})
+    # The self-hosted server does not expand metric globs (a bare
+    # `define_metric("eval/*", step_metric="iteration")` is stored but
+    # ignored), so every scalar must be registered explicitly to get the
+    # iteration x-axis in charts.
+    metric_names = sorted({key for _, metrics in history for key in metrics})
+    for metric_name in metric_names:
+        wandb.define_metric(metric_name, step_metric="iteration")
 
     detail_columns = [
         "series",
@@ -421,15 +507,24 @@ def log_to_wandb(
         "winrate",
         "standard_error",
         "checkpoint",
+        "opponent_member",
+        "opponent_iteration",
+        "opponent_checkpoint",
     ]
     detail_table = wandb.Table(
         columns=detail_columns, data=summary.detail_rows()
     )
 
-    final_iteration = history[-1][0] if history else 0
-    wandb.log(
-        {"iteration": final_iteration, "evaluation/details": detail_table}
-    )
+    for index, (iteration, metrics) in enumerate(history):
+        payload: dict[str, object] = {"iteration": iteration, **metrics}
+        if index == len(history) - 1:
+            payload["evaluation/details"] = detail_table
+        # Log with the population iteration as the W&B step as well, so the
+        # default `_step` axis matches the iteration even if the server ignores
+        # the custom step metric.
+        wandb.log(payload, step=iteration)
+    if not history:
+        wandb.log({"evaluation/details": detail_table}, step=0)
     print(f"Logged evaluation to W&B run {run.id} ({run.name})")
 
 
