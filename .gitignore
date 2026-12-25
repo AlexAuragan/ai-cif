@@ -21,3 +21,9 @@ checkpoints
 wandb
 data
 logs
+
+# generated run outputs
+benchmarks/bench_*/
+benchmarks/interpolate_*/
+benchmarks/profile_*/
+experiments/run-*/
