@@ -10,6 +10,9 @@ wheels/
 .venv
 .idea
 
+# Secrets
+.env
+
 # Cache
 .ruff_cache
 
