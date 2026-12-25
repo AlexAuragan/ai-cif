@@ -50,24 +50,30 @@ ITERATION_RE = re.compile(
     r"overhead=(?P<overhead_seconds>-?[\d.]+)s\)"
 )
 
+# Diamond-era config that reached ~30 battles/s: 25 workers x 10 lanes = 250
+# concurrent slots, gpu_batch_size 32, gpu_batch_wait_ms 0.5, rollout_battles
+# 1000, epochs 6, minibatch 256. The current stage-4 defaults are 16 x 3 = 48
+# slots, gpu_batch_size 192, wait 1.78 ms, rollout 96. The bounds below
+# deliberately straddle both so one sweep can tell whether the current config
+# is leaving throughput on the table (see the Diamond comparison notes).
 DEFAULT_SEARCH_SPACE: dict[str, dict[str, Any]] = {
-    "running.workers": {"type": "int", "min": 10, "max": 20},
+    "running.workers": {"type": "int", "min": 10, "max": 25},
     "running.threads": {"type": "int", "min": 1, "max": 3},
-    "running.battle_lanes": {"type": "int", "min": 3, "max": 10},
+    "running.battle_lanes": {"type": "int", "min": 3, "max": 12},
     "running.gpu_batch_size": {
         "type": "int",
-        "min": 128,
+        "min": 32,
         "max": 256,
         "step": 16,
     },
-    "running.gpu_batch_wait_ms": {"type": "float", "min": 0.5, "max": 4.5},
+    "running.gpu_batch_wait_ms": {"type": "float", "min": 0.25, "max": 4.5},
     "training.rollout_battles": {
         "type": "int",
-        "min": 64,
-        "max": 128,
+        "min": 96,
+        "max": 1024,
         "step": 32,
     },
-    "ppo.epochs": {"type": "int", "min": 1, "max": 3},
+    "ppo.epochs": {"type": "int", "min": 1, "max": 6},
     "ppo.minibatch_size": {"type": "int", "min": 128, "max": 384, "step": 32},
 }
 
@@ -568,6 +574,39 @@ def _load_explicit_configs(
     return configs
 
 
+def _enforce_rollout_concurrency(
+    config: dict[str, Any],
+    space: dict[str, dict[str, Any]],
+    fixed: dict[str, Any],
+) -> None:
+    """Keep a sampled rollout at least as large as the concurrent slots.
+
+    One update runs ``training.rollout_battles`` battles across
+    ``running.workers * running.battle_lanes`` slots. If the rollout is
+    smaller than the slot count, the extra slots sit idle and the measured
+    battles/s under-reports that configuration; the sweep would then reject
+    high-concurrency settings for the wrong reason. Pinned values are left
+    alone.
+    """
+    if "training.rollout_battles" in fixed:
+        return
+    spec = space.get("training.rollout_battles")
+    workers = config.get("running.workers")
+    lanes = config.get("running.battle_lanes")
+    rollout = config.get("training.rollout_battles")
+    if spec is None or workers is None or lanes is None or rollout is None:
+        return
+    required = int(workers) * int(lanes)
+    step = spec.get("step")
+    if step:
+        required = math.ceil(required / int(step)) * int(step)
+    high = spec.get("max")
+    if high is not None:
+        required = min(required, int(high))
+    if int(rollout) < required:
+        config["training.rollout_battles"] = int(required)
+
+
 def _generate_configs(
     args: argparse.Namespace,
     space: dict[str, dict[str, Any]],
@@ -611,6 +650,7 @@ def _generate_configs(
                 config[key] = _jitter_spec(
                     spec, current, args.refine_jitter, rng
                 )
+        _enforce_rollout_concurrency(config, space, fixed)
         key = _config_key(config, param_keys)
         if key in seen:
             continue

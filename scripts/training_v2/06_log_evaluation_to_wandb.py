@@ -276,12 +276,18 @@ class EvaluationSummary:
                 row[f"eval/{series}/win_rate_vs_heuristics"] = (
                     heuristics.winrate
                 )
+                row[f"eval/{series}/std_error_win_rate_vs_heuristics"] = (
+                    heuristics.standard_error
+                )
 
             checkpoints = self.tally(participant.label, VS_CHECKPOINTS)
             if checkpoints is not None and checkpoints.battles > 0:
                 total_battles += checkpoints.battles
                 row[f"eval/{series}/win_rate_vs_checkpoints"] = (
                     checkpoints.winrate
+                )
+                row[f"eval/{series}/std_error_win_rate_vs_checkpoints"] = (
+                    checkpoints.standard_error
                 )
 
             for aggregate, metric in (

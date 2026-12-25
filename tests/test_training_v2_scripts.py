@@ -206,6 +206,36 @@ class TrainingV2ScriptTests(unittest.TestCase):
         with self.assertRaises(script.argparse.ArgumentTypeError):
             script.population_schedule("1000")
 
+    def test_benchmark_rollout_covers_sampled_concurrency(self) -> None:
+        script = load_script("00_benchmark.py")
+        args = SimpleNamespace(
+            trials=40,
+            seed=3,
+            refine_from=None,
+            configs_file=None,
+            refine_top=1,
+            refine_jitter=0.3,
+            objective="battles_per_second",
+        )
+        configs = script._generate_configs(
+            args,
+            script.DEFAULT_SEARCH_SPACE,
+            {},
+            list(script.DEFAULT_SEARCH_SPACE),
+        )
+        self.assertEqual(len(configs), 40)
+        max_rollout = script.DEFAULT_SEARCH_SPACE["training.rollout_battles"][
+            "max"
+        ]
+        for config in configs:
+            self.assertGreaterEqual(
+                config["training.rollout_battles"],
+                min(
+                    max_rollout,
+                    config["running.workers"] * config["running.battle_lanes"],
+                ),
+            )
+
     def test_benchmark_loads_explicit_configs_and_repeats(self) -> None:
         script = load_script("00_benchmark.py")
         config = {
@@ -401,6 +431,18 @@ class TrainingV2ScriptTests(unittest.TestCase):
             )
             self.assertAlmostEqual(
                 history[1500]["eval/run-1000-2/win_rate_vs_heuristics"], 0.575
+            )
+            # The roll-up series must carry a standard error too, so charts
+            # can draw error bars for it like the per-opponent series.
+            self.assertAlmostEqual(
+                history[1500][
+                    "eval/run-1000-1/std_error_win_rate_vs_heuristics"
+                ],
+                heuristics.standard_error,
+            )
+            self.assertIn(
+                "eval/run-1000-1/std_error_win_rate_vs_checkpoints",
+                history[1500],
             )
 
             # Agent vs its own history: m1@1500 vs m1@2000 only, 0.525 for

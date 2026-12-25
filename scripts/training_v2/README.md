@@ -177,10 +177,18 @@ sequentially, one at a time, so timings are not contaminated by contention.
 By default a deterministic random search samples the built-in search space
 (`running.workers`, `running.threads`, `running.battle_lanes`,
 `running.gpu_batch_size`, `running.gpu_batch_wait_ms`,
-`training.rollout_battles`, `ppo.epochs`, `ppo.minibatch_size`). Use `--fixed
+`training.rollout_battles`, `ppo.epochs`, `ppo.minibatch_size`). The bounds are
+chosen to straddle both the current stage-4 defaults (16 workers x 3 lanes,
+`gpu_batch_size` 192, `rollout_battles` 96) and the older diamond-era settings
+(25 workers x 10 lanes, `gpu_batch_size` 32, `gpu_batch_wait_ms` 0.5,
+`rollout_battles` 1000, `epochs` 6), so one sweep can say whether higher
+concurrency or smaller batches beat the current configuration. Use `--fixed
 KEY=VALUE` to pin parameters (for example `--fixed ppo.epochs=4
 --fixed ppo.minibatch_size=1024`), or `--search-space path.json` to supply a
-different space. When a configuration looks good, refine around its best rows:
+different space. Sampled `training.rollout_battles` is raised to at least
+`running.workers * running.battle_lanes` so extra concurrent slots are not left
+idle (a pinned `--fixed training.rollout_battles=...` is honoured). When a
+configuration looks good, refine around its best rows:
 
 ```bash
 uv run --no-sync scripts/training_v2/00_benchmark.py \
