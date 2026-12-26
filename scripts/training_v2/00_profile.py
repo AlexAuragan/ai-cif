@@ -96,6 +96,7 @@ STEP_FIELDS = [
     "total_loss",
     "approx_kl",
     "max_approx_kl",
+    "kl_ratio",
     "clip_fraction",
     "early_stop",
     *USAGE_FIELDS,
@@ -598,6 +599,7 @@ class Profile:
             "total_loss": metrics.total_loss,
             "approx_kl": metrics.approx_kl,
             "max_approx_kl": metrics.max_approx_kl,
+            "kl_ratio": metrics.kl_ratio,
             "clip_fraction": metrics.clip_fraction,
             "early_stop": int(bool(metrics.early_stop)),
         }

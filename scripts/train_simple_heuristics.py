@@ -952,6 +952,7 @@ async def train(
                     "ppo/entropy": metrics.entropy,
                     "ppo/total_loss": metrics.total_loss,
                     "ppo/approx_kl": metrics.approx_kl,
+                    "ppo/kl_ratio": metrics.kl_ratio,
                     "ppo/clip_fraction": metrics.clip_fraction,
                     "ppo/mean_value": metrics.mean_value,
                     "ppo/mean_return": metrics.mean_return,

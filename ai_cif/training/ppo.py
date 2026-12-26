@@ -22,7 +22,8 @@ class PPOConfig:
     epochs: int = 4
     minibatch_size: int = 256
 
-    # Stop the epochs if the kl > kl_target * kl_ratio_threshold
+    # Stop the epochs when the decision-weighted mean approx KL of the
+    # update exceeds kl_target * kl_ratio_threshold.
     kl_target: float = 0.2
     kl_ratio_threshold: float | None = None
 
@@ -114,6 +115,8 @@ class PPOMetrics:
 
     approx_kl: float
     max_approx_kl: float
+    # approx_kl / kl_target, directly comparable to kl_ratio_threshold.
+    kl_ratio: float
     clip_fraction: float
 
     early_stop: bool
@@ -374,9 +377,15 @@ def ppo_update(
             )
 
             if config.kl_ratio_threshold is not None:
+                # Stop on the decision-weighted mean approx KL of the update
+                # so far, not a single minibatch's estimate: taking a max over
+                # many noisy minibatch estimates trips the threshold on almost
+                # every update even when the update's overall drift is small.
                 # This synchronization is necessary to make the stopping
                 # decision. No metrics otherwise synchronize inside the loop.
-                kl_value = float(approx_kl.item())
+                kl_value = float(
+                    (metric_sums["approx_kl"] / metric_count).item()
+                )
 
                 if kl_value > config.kl_target * config.kl_ratio_threshold:
                     early_stop = True
@@ -404,17 +413,20 @@ def ppo_update(
 
         return float((metric_sums[name] / metric_count).item())
 
+    approx_kl = weighted_metric("approx_kl")
+
     return PPOMetrics(
         policy_loss=weighted_metric("policy_loss"),
         value_loss=weighted_metric("value_loss"),
         entropy=weighted_metric("entropy"),
         total_loss=weighted_metric("total_loss"),
-        approx_kl=weighted_metric("approx_kl"),
+        approx_kl=approx_kl,
         max_approx_kl=(
             0.0
             if maximum_approx_kl is None
             else float(maximum_approx_kl.item())
         ),
+        kl_ratio=approx_kl / config.kl_target,
         clip_fraction=weighted_metric("clip_fraction"),
         early_stop=early_stop,
         mean_value=float(old_values.mean().item()),

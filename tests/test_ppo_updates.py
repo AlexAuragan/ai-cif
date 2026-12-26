@@ -116,6 +116,7 @@ class PPOUpdateTests(unittest.TestCase):
             metrics.total_loss,
             metrics.approx_kl,
             metrics.max_approx_kl,
+            metrics.kl_ratio,
             metrics.clip_fraction,
         ):
             self.assertEqual(value, 0.0)
@@ -137,6 +138,40 @@ class PPOUpdateTests(unittest.TestCase):
         self.assertGreater(metrics.approx_kl, 1e-6)
         self.assertGreaterEqual(metrics.max_approx_kl, metrics.approx_kl)
         self.assertGreaterEqual(metrics.approx_kl, 0.0)
+
+    def test_early_stop_uses_mean_kl_not_single_minibatch(self):
+        rollout = make_rollout()
+        # Two decisions match the policy (approx KL 0); the third is far from
+        # it (approx KL ~6.7). Stopping on the per-minibatch max would trigger
+        # on the third decision, but the decision-weighted mean (~2.2) stays
+        # below the 4.0 threshold, so the update must not stop early.
+        rollout.old_log_probs.copy_(
+            torch.tensor([-math.log(2.0), -math.log(2.0), -3.0])
+        )
+        model = TinyModel()
+        with patch(
+            "ai_cif.training.ppo.torch.randperm", return_value=torch.arange(3)
+        ):
+            metrics = ppo_update(
+                model,
+                make_optimizer(model),
+                rollout,
+                PPOConfig(
+                    epochs=1,
+                    minibatch_size=1,
+                    kl_target=1.0,
+                    kl_ratio_threshold=4.0,
+                ),
+                torch.device("cpu"),
+            )
+
+        self.assertEqual(len(model.forward_calls), 3)
+        self.assertFalse(metrics.early_stop)
+        self.assertGreater(metrics.max_approx_kl, 4.0)
+        self.assertLess(metrics.approx_kl, 4.0)
+        self.assertAlmostEqual(
+            metrics.kl_ratio, metrics.approx_kl / 1.0, places=6
+        )
 
     def test_metrics_are_decision_weighted_and_stream_minibatches(self):
         rollout = make_rollout(oracle=True)
