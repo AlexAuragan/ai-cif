@@ -91,7 +91,25 @@ def parse_args() -> argparse.Namespace:
         help="Shared warmed V2 checkpoint from stage 3",
     )
     parser.add_argument("--no-wandb", action="store_true")
-    parser.add_argument("--wandb-group")
+    parser.add_argument("--wandb-group", default=None)
+    parser.add_argument(
+        "--wandb-run-prefix",
+        default=None,
+        help=(
+            "Optional W&B run-name prefix for a forked run series "
+            "(e.g. run-2000). Checkpoint paths stay on --population-prefix."
+        ),
+    )
+    parser.add_argument(
+        "--member-reward",
+        action="append",
+        default=[],
+        metavar="INDEX:KEY=VALUE[,KEY=VALUE...]",
+        help=(
+            "Per-member reward weight override, e.g. "
+            "--member-reward 1:outcome_weight=0,own_hp_weight=0.5,enemy_hp_weight=0.5"
+        ),
+    )
     parser.add_argument("--eval-history-limit", type=nonnegative_int)
     parser.add_argument("--eval-battles-per-opponent", type=positive_int)
     parser.add_argument(
@@ -160,6 +178,12 @@ def parse_args() -> argparse.Namespace:
         or Path(args.wandb_name).name != args.wandb_name
     ):
         parser.error("--population-prefix must be one filename, not a path")
+    if args.wandb_run_prefix is not None and (
+        not args.wandb_run_prefix
+        or args.wandb_run_prefix in {".", ".."}
+        or Path(args.wandb_run_prefix).name != args.wandb_run_prefix
+    ):
+        parser.error("--wandb-run-prefix must be one filename, not a path")
     if args.last_step is not None and args.last_step < 1000:
         parser.error("--last-step must be >= 1000 (the upstream initial step)")
     if (
@@ -278,6 +302,10 @@ def _run(args: argparse.Namespace) -> None:
         upstream_argv.append("--no-wandb")
     if args.wandb_group is not None:
         upstream_argv.extend(("--wandb-group", args.wandb_group))
+    if getattr(args, "wandb_run_prefix", None) is not None:
+        upstream_argv.extend(("--wandb-run-prefix", args.wandb_run_prefix))
+    for entry in getattr(args, "member_reward", []):
+        upstream_argv.extend(("--member-reward", entry))
     if args.eval_history_limit is not None:
         upstream_argv.extend(
             ("--eval-history-limit", str(args.eval_history_limit))

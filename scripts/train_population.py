@@ -15,7 +15,7 @@ import threading
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ProcessPoolExecutor
 from copy import copy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from multiprocessing.queues import Queue as ProcessQueue
 from pathlib import Path
@@ -126,12 +126,12 @@ REWARD_CONFIG = RewardConfig(
 )
 
 PPO_CONFIG = PPOConfig(
-    learning_rate=5e-5,
+    learning_rate=1e-4,
     clip_epsilon=0.2,
     value_coef=0.5,
-    entropy_coef=0.01,
+    entropy_coef=0.001,
     max_grad_norm=0.5,
-    epochs=1,
+    epochs=4,
     minibatch_size=352,
     kl_target=0.02,
     kl_ratio_threshold=2,
@@ -142,7 +142,7 @@ PPO_CONFIG = PPOConfig(
 
 TRAINING_CONFIG = TrainingConfig(
     iterations=2000,
-    rollout_battles=96,
+    rollout_battles=512,
     # Kept because TrainingConfig requires it. Population evaluation below uses
     # EVAL_BATTLES_PER_OPPONENT instead of a single total battle count.
     eval_battles=1000,
@@ -154,15 +154,15 @@ TRAINING_CONFIG = TrainingConfig(
 RUNNING_CONFIG = RunningConfig(
     url=DEFAULT_WEBSOCKET_URL,
     format="gen4randombattle",
-    workers=16,
-    threads=3,
+    workers=20,
+    threads=2,
     checkpoint_dir=Path("checkpoints"),
     wandb_project="ai-cif",
     wandb_entity=None,
-    battle_lanes=3,
+    battle_lanes=7,
     eval_battle_lanes=20,
-    gpu_batch_size=192,
-    gpu_batch_wait_ms=1.776354,
+    gpu_batch_size=96,
+    gpu_batch_wait_ms=1.0,
 )
 
 TENSORIZER = BattleTensorizer(max_history=32, vocab_gen=4)
@@ -291,6 +291,84 @@ def population_config_from_args(args: argparse.Namespace) -> PopulationConfig:
 
 def historical_model_key(member_index: int, iteration: int) -> str:
     return f"historical/model_{member_index:02d}/iteration_{iteration:05d}"
+
+
+_MEMBER_REWARD_ALIASES = {
+    "outcome": "outcome_weight",
+    "own_hp": "own_hp_weight",
+    "enemy_hp": "enemy_hp_weight",
+    "speed": "speed_weight",
+}
+
+
+def _parse_reward_assignments(assignments: list[str]) -> dict[str, float]:
+    values: dict[str, float] = {}
+    for item in assignments:
+        if not item:
+            continue
+        if "=" not in item:
+            raise ValueError(
+                f"Expected KEY=VALUE reward assignment, got {item!r}"
+            )
+        key, raw = item.split("=", 1)
+        key = _MEMBER_REWARD_ALIASES.get(key, key)
+        if key not in REWARD_TYPES:
+            raise ValueError(f"Unknown reward field: {key!r}")
+        values[key] = REWARD_TYPES[key](raw)
+    return values
+
+
+def reward_config_with_overrides(
+    *, reward_config: RewardConfig, overrides: list[str]
+) -> RewardConfig:
+    """Apply ``--set-reward`` overrides to the frozen RewardConfig."""
+    if not overrides:
+        return reward_config
+    return replace(reward_config, **_parse_reward_assignments(overrides))
+
+
+def parse_member_reward_overrides(
+    entries: list[str],
+) -> dict[int, dict[str, float]]:
+    """Parse repeated ``MEMBER:KEY=VALUE[,KEY=VALUE...]`` overrides."""
+    overrides: dict[int, dict[str, float]] = {}
+    for entry in entries:
+        if ":" not in entry:
+            raise ValueError(
+                "Member reward overrides must be INDEX:KEY=VALUE[,...], "
+                f"got {entry!r}"
+            )
+        index_text, assignments_text = entry.split(":", 1)
+        try:
+            member = int(index_text)
+        except ValueError as error:
+            raise ValueError(f"Invalid member index in {entry!r}") from error
+        if not 1 <= member <= POPULATION_SIZE:
+            raise ValueError(
+                f"Member index {member} is outside 1..{POPULATION_SIZE}"
+            )
+        if member in overrides:
+            raise ValueError(
+                f"Duplicated member reward override for member {member}"
+            )
+        overrides[member] = _parse_reward_assignments(
+            assignments_text.split(",")
+        )
+    return overrides
+
+
+def member_reward_config(
+    *,
+    member_index: int,
+    reward_config: RewardConfig,
+    member_reward_overrides: dict[int, dict[str, float]] | None,
+) -> RewardConfig:
+    if not member_reward_overrides:
+        return reward_config
+    fields = member_reward_overrides.get(member_index)
+    if not fields:
+        return reward_config
+    return replace(reward_config, **fields)
 
 
 def historical_snapshot_iterations(current_iteration: int) -> list[int]:
@@ -2800,6 +2878,16 @@ def load_population_state(
     return state
 
 
+def wandb_run_id_filename(*, run_prefix: str) -> str:
+    if run_prefix == "":
+        raise ValueError("W&B run prefix must not be empty")
+    safe = "".join(
+        character if character.isalnum() or character in "-_" else "_"
+        for character in run_prefix
+    )
+    return f"wandb_run_id_{safe}.txt"
+
+
 def init_wandb_run(
     *,
     args: argparse.Namespace,
@@ -2818,10 +2906,16 @@ def init_wandb_run(
     if args.no_wandb:
         return None
 
+    wandb_run_prefix = getattr(args, "wandb_run_prefix", None)
     run_name = member_run_name(
-        population_prefix=population_prefix, member_index=model_index
+        population_prefix=wandb_run_prefix or population_prefix,
+        model_index=model_index,
     )
-    run_id_path = checkpoint_dir / WANDB_RUN_ID_FILENAME
+    run_id_path = (
+        checkpoint_dir / WANDB_RUN_ID_FILENAME
+        if wandb_run_prefix is None
+        else checkpoint_dir / wandb_run_id_filename(run_prefix=wandb_run_prefix)
+    )
 
     if run_id_path.is_file():
         run_id = run_id_path.read_text().strip()
@@ -2857,6 +2951,7 @@ def init_wandb_run(
                     for member, step in member_join_iterations().items()
                 },
                 "population_prefix": population_prefix,
+                "wandb_run_prefix": wandb_run_prefix,
                 "model_index": model_index,
                 "initial_step": INITIAL_STEP,
                 "last_step": LAST_STEP,
@@ -4049,9 +4144,17 @@ async def run_population(
     model_config: ModelConfig,
     tensorizer: BattleTensorizer,
     population_config: PopulationConfig | None = None,
+    member_reward_overrides: dict[int, dict[str, float]] | None = None,
 ) -> None:
     population_config = population_config or DEFAULT_POPULATION_CONFIG
     validate_population_config(population_config, tensorizer)
+
+    def reward_config_for(member_index: int) -> RewardConfig:
+        return member_reward_config(
+            member_index=member_index,
+            reward_config=reward_config,
+            member_reward_overrides=member_reward_overrides,
+        )
 
     if not torch.cuda.is_available():
         raise RuntimeError(
@@ -4103,7 +4206,7 @@ async def run_population(
                     target_step=target_step,
                     ppo_config=ppo_config,
                     training_config=training_config,
-                    reward_config=reward_config,
+                    reward_config=reward_config_for(member_index),
                     running_config=running_config,
                     model_config=model_config,
                     tensorizer=tensorizer,
@@ -4172,7 +4275,7 @@ async def run_population(
                         population_step=target_step,
                         ppo_config=ppo_config,
                         training_config=training_config,
-                        reward_config=reward_config,
+                        reward_config=reward_config_for(member_index),
                         running_config=running_config,
                         model_config=model_config,
                         tensorizer=tensorizer,
@@ -4278,7 +4381,7 @@ async def run_population(
                     target_ppo_updates=state.recovery_target_ppo_updates,
                     ppo_config=ppo_config,
                     training_config=training_config,
-                    reward_config=reward_config,
+                    reward_config=reward_config_for(member_index),
                     running_config=running_config,
                     model_config=model_config,
                     tensorizer=tensorizer,
@@ -4293,7 +4396,7 @@ async def run_population(
                     population_step=target_step,
                     ppo_config=ppo_config,
                     training_config=training_config,
-                    reward_config=reward_config,
+                    reward_config=reward_config_for(member_index),
                     running_config=running_config,
                     model_config=model_config,
                     tensorizer=tensorizer,
@@ -4410,6 +4513,28 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--no-wandb", action="store_true")
     parser.add_argument("--wandb-group", default=None)
+    parser.add_argument(
+        "--wandb-run-prefix",
+        default=None,
+        help=(
+            "Optional W&B run-name prefix for a forked run series, e.g. "
+            "run-2000. Checkpoint/population paths still use the population "
+            "prefix. New W&B runs are created under this prefix; the original "
+            "run IDs are left untouched."
+        ),
+    )
+    parser.add_argument(
+        "--member-reward",
+        action="append",
+        default=[],
+        metavar="INDEX:KEY=VALUE[,KEY=VALUE...]",
+        help=(
+            "Per-member reward weight override, e.g. "
+            "--member-reward 1:outcome_weight=0,own_hp_weight=0.5,enemy_hp_weight=0.5. "
+            "May be repeated for different members. Unspecified members use "
+            "the shared reward config."
+        ),
+    )
     parser.add_argument("--set-training", nargs="*", default=[])
     parser.add_argument("--set-ppo", nargs="*", default=[])
     parser.add_argument("--set-reward", nargs="*", default=[])
@@ -4429,9 +4554,21 @@ async def main() -> None:
     args = parse_args()
     apply_overrides(ppo_config, args.set_ppo, PPO_TYPES)
     apply_overrides(training_config, args.set_training, TRAINING_TYPES)
-    apply_overrides(reward_config, args.set_reward, REWARD_TYPES)
+    reward_config = reward_config_with_overrides(
+        reward_config=reward_config, overrides=args.set_reward
+    )
     apply_overrides(running_config, args.set_running, RUNNING_TYPES)
     apply_overrides(model_config, args.set_model, MODEL_TYPES)
+
+    member_reward_overrides = parse_member_reward_overrides(
+        getattr(args, "member_reward", [])
+    )
+    for member_index in member_reward_overrides:
+        member_reward_config(
+            member_index=member_index,
+            reward_config=reward_config,
+            member_reward_overrides=member_reward_overrides,
+        )
 
     await run_population(
         args=args,
@@ -4442,6 +4579,7 @@ async def main() -> None:
         model_config=model_config,
         tensorizer=tensorizer,
         population_config=population_config_from_args(args),
+        member_reward_overrides=member_reward_overrides,
     )
 
 

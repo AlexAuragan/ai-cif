@@ -436,6 +436,72 @@ class PopulationCheckpointSchemaTests(unittest.TestCase):
                 population.validate_population_config(config, self.tensorizer)
 
 
+class RewardProfileTests(unittest.TestCase):
+    def test_member_reward_overrides_apply_per_member(self) -> None:
+        base = population.REWARD_CONFIG
+        overrides = population.parse_member_reward_overrides(
+            [
+                "1:outcome_weight=0,own_hp_weight=0.5,enemy_hp_weight=0.5",
+                "4:outcome_weight=1,own_hp_weight=0,enemy_hp_weight=0",
+            ]
+        )
+        self.assertEqual(overrides[1]["outcome_weight"], 0.0)
+        self.assertEqual(overrides[4]["outcome_weight"], 1.0)
+
+        member_one = population.member_reward_config(
+            member_index=1,
+            reward_config=base,
+            member_reward_overrides=overrides,
+        )
+        self.assertEqual(member_one.outcome_weight, 0.0)
+        self.assertEqual(member_one.own_hp_weight, 0.5)
+        self.assertEqual(member_one.enemy_hp_weight, 0.5)
+
+        member_two = population.member_reward_config(
+            member_index=2,
+            reward_config=base,
+            member_reward_overrides=overrides,
+        )
+        self.assertEqual(member_two, base)
+
+    def test_member_reward_overrides_validate(self) -> None:
+        with self.assertRaisesRegex(ValueError, "outside 1"):
+            population.parse_member_reward_overrides(["0:outcome_weight=0.5"])
+        with self.assertRaisesRegex(ValueError, "Unknown reward field"):
+            population.parse_member_reward_overrides(["1:bogus_weight=0.5"])
+        with self.assertRaisesRegex(ValueError, "Duplicated"):
+            population.parse_member_reward_overrides(
+                ["1:outcome_weight=0.5", "1:own_hp_weight=0.5"]
+            )
+
+        overrides = population.parse_member_reward_overrides(
+            ["1:outcome_weight=1,own_hp_weight=1"]
+        )
+        with self.assertRaisesRegex(ValueError, "sum to <= 1"):
+            population.member_reward_config(
+                member_index=1,
+                reward_config=population.REWARD_CONFIG,
+                member_reward_overrides=overrides,
+            )
+
+    def test_reward_config_with_overrides_handles_frozen_config(self) -> None:
+        updated = population.reward_config_with_overrides(
+            reward_config=population.REWARD_CONFIG,
+            overrides=["outcome_weight=0.1", "own_hp_weight=0.45"],
+        )
+        self.assertAlmostEqual(updated.outcome_weight, 0.1)
+        self.assertAlmostEqual(updated.own_hp_weight, 0.45)
+        self.assertAlmostEqual(population.REWARD_CONFIG.outcome_weight, 0.4)
+
+    def test_wandb_run_id_filename_separates_forked_runs(self) -> None:
+        self.assertEqual(
+            population.wandb_run_id_filename(run_prefix="run-2000"),
+            "wandb_run_id_run-2000.txt",
+        )
+        with self.assertRaisesRegex(ValueError, "must not be empty"):
+            population.wandb_run_id_filename(run_prefix="")
+
+
 class FixedBenchmarkComparisonTests(unittest.TestCase):
     def test_recovery_comparison_excludes_rolling_history(self) -> None:
         current = {

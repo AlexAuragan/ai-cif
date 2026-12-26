@@ -206,6 +206,36 @@ class TrainingV2ScriptTests(unittest.TestCase):
         with self.assertRaises(script.argparse.ArgumentTypeError):
             script.population_schedule("1000")
 
+    def test_population_wrapper_accepts_member_rewards_and_fork(self) -> None:
+        script = load_script("04_train_population.py")
+        with tempfile.TemporaryDirectory() as directory:
+            weights = Path(directory) / "critic.pt"
+            weights.write_bytes(b"x")
+            argv = [
+                "04_train_population.py",
+                "--population-prefix",
+                "run-1000",
+                "--initial-weights",
+                str(weights),
+                "--wandb-run-prefix",
+                "run-2000",
+                "--member-reward",
+                "1:outcome_weight=0,own_hp_weight=0.5,enemy_hp_weight=0.5",
+                "--member-reward",
+                "4:outcome_weight=1,own_hp_weight=0,enemy_hp_weight=0",
+            ]
+            with patch.object(sys, "argv", argv):
+                args = script.parse_args()
+        self.assertEqual(args.wandb_name, "run-1000")
+        self.assertEqual(args.wandb_run_prefix, "run-2000")
+        self.assertEqual(
+            args.member_reward,
+            [
+                "1:outcome_weight=0,own_hp_weight=0.5,enemy_hp_weight=0.5",
+                "4:outcome_weight=1,own_hp_weight=0,enemy_hp_weight=0",
+            ],
+        )
+
     def test_benchmark_rollout_covers_sampled_concurrency(self) -> None:
         script = load_script("00_benchmark.py")
         args = SimpleNamespace(

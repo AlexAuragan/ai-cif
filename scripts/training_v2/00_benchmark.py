@@ -52,10 +52,11 @@ ITERATION_RE = re.compile(
 
 # Diamond-era config that reached ~30 battles/s: 25 workers x 10 lanes = 250
 # concurrent slots, gpu_batch_size 32, gpu_batch_wait_ms 0.5, rollout_battles
-# 1000, epochs 6, minibatch 256. The current stage-4 defaults are 16 x 3 = 48
-# slots, gpu_batch_size 192, wait 1.78 ms, rollout 96. The bounds below
-# deliberately straddle both so one sweep can tell whether the current config
-# is leaving throughput on the table (see the Diamond comparison notes).
+# 1000, epochs 6, minibatch 256. The stage-4 defaults after the runtime sweep
+# are 20 workers x 7 lanes = 140 slots, gpu_batch_size 96, wait 1.0 ms,
+# rollout_battles 512; that measured ~13% more rollout throughput than the
+# previous 16 x 3 defaults. The bounds below deliberately straddle both so a
+# sweep can tell whether either end is leaving throughput on the table.
 DEFAULT_SEARCH_SPACE: dict[str, dict[str, Any]] = {
     "running.workers": {"type": "int", "min": 10, "max": 25},
     "running.threads": {"type": "int", "min": 1, "max": 3},
@@ -79,14 +80,14 @@ DEFAULT_SEARCH_SPACE: dict[str, dict[str, Any]] = {
 
 SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
     "running": {
-        "workers": 16,
-        "threads": 3,
-        "battle_lanes": 3,
-        "gpu_batch_size": 192,
-        "gpu_batch_wait_ms": 1.776354,
+        "workers": 20,
+        "threads": 2,
+        "battle_lanes": 7,
+        "gpu_batch_size": 96,
+        "gpu_batch_wait_ms": 1.0,
     },
-    "training": {"rollout_battles": 96},
-    "ppo": {"epochs": 1, "minibatch_size": 352},
+    "training": {"rollout_battles": 512},
+    "ppo": {"epochs": 4, "minibatch_size": 352},
 }
 
 # Parameters that would break the bounded benchmark or per-trial isolation.

@@ -178,8 +178,9 @@ By default a deterministic random search samples the built-in search space
 (`running.workers`, `running.threads`, `running.battle_lanes`,
 `running.gpu_batch_size`, `running.gpu_batch_wait_ms`,
 `training.rollout_battles`, `ppo.epochs`, `ppo.minibatch_size`). The bounds are
-chosen to straddle both the current stage-4 defaults (16 workers x 3 lanes,
-`gpu_batch_size` 192, `rollout_battles` 96) and the older diamond-era settings
+chosen to straddle both the current stage-4 defaults (20 workers x 7 lanes,
+`gpu_batch_size` 96, `gpu_batch_wait_ms` 1.0, `rollout_battles` 512) and the
+older diamond-era settings
 (25 workers x 10 lanes, `gpu_batch_size` 32, `gpu_batch_wait_ms` 0.5,
 `rollout_battles` 1000, `epochs` 6), so one sweep can say whether higher
 concurrency or smaller batches beat the current configuration. Use `--fixed
@@ -414,6 +415,31 @@ Useful `--set-running` fields include `url=...`, `checkpoint_dir=...`,
 `workers=...`, `threads=...`, `battle_lanes=...`, `eval_battle_lanes=...`, and
 `gpu_batch_size=...`. Keep the same team seed and opponent/reward/PPO settings
 for an uninterrupted run.
+
+**Per-member reward profiles:** pass one `--member-reward` per member in the
+form `INDEX:KEY=VALUE[,KEY=VALUE...]`, where `INDEX` is the 1-based population
+member index and keys are `RewardConfig` fields (`outcome_weight`,
+`own_hp_weight`, `enemy_hp_weight`, `speed_weight`, `speed_scale`; short
+aliases `outcome`, `own_hp`, `enemy_hp` and `speed` also work). Members without
+an override fall back to the shared reward config (including `--set-reward`
+overrides). Example:
+
+```bash
+uv run --no-sync scripts/training_v2/04_train_population.py \
+  --population-prefix run-1000 \
+  --wandb-run-prefix run-2000 \
+  --member-reward 1:outcome_weight=0,own_hp_weight=0.5,enemy_hp_weight=0.5 \
+  --member-reward 2:outcome_weight=0.25,own_hp_weight=0.375,enemy_hp_weight=0.375 \
+  --member-reward 3:outcome_weight=0.5,own_hp_weight=0.25,enemy_hp_weight=0.25 \
+  --member-reward 4:outcome_weight=1,own_hp_weight=0,enemy_hp_weight=0
+```
+
+**Fork W&B runs:** `--wandb-run-prefix run-2000` creates new W&B runs named
+`run-2000-<member>` while checkpoints/state stay under the
+`--population-prefix` (`run-1000` here). The fork stores its own run IDs in
+`wandb_run_id_<prefix>.txt`, so the original runs/IDs are untouched and both
+can be resumed independently. The new runs get a fresh config (including the
+per-member reward), which a plain resume of the original runs would not.
 
 ### 05 — Evaluate selected population checkpoints
 
