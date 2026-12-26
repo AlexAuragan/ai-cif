@@ -2909,7 +2909,7 @@ def init_wandb_run(
     wandb_run_prefix = getattr(args, "wandb_run_prefix", None)
     run_name = member_run_name(
         population_prefix=wandb_run_prefix or population_prefix,
-        model_index=model_index,
+        member_index=model_index,
     )
     run_id_path = (
         checkpoint_dir / WANDB_RUN_ID_FILENAME
