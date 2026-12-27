@@ -126,15 +126,15 @@ REWARD_CONFIG = RewardConfig(
 )
 
 PPO_CONFIG = PPOConfig(
-    learning_rate=1e-4,
+    learning_rate=5e-5,
     clip_epsilon=0.2,
     value_coef=0.5,
     entropy_coef=0.001,
     max_grad_norm=0.5,
-    epochs=4,
+    epochs=2,
     minibatch_size=352,
     kl_target=0.02,
-    kl_ratio_threshold=2,
+    kl_ratio_threshold=1.5,
     gamma=1,
     gae_lambda=0.98,
 )
