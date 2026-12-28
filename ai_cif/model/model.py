@@ -456,7 +456,7 @@ class TransformerBattleModel(nn.Module):
         pokemon_tokens = pokemon_projection(pokemon)
         pokemon_padding: Tensor | None = None
 
-        if self.config.transformer_version == 2:
+        if self.config.transformer_version >= 2:
             # A padded query is not disabled by src_key_padding_mask. Zero its
             # input as well as masking its key so stale absent-row features
             # cannot affect that slot's switch logit through the residual path.
