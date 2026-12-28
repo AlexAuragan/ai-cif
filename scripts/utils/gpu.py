@@ -2,7 +2,7 @@ import asyncio
 import queue
 import threading
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from multiprocessing.queues import Queue as ProcessQueue
 from time import perf_counter
 
@@ -51,6 +51,20 @@ class InferenceResponse:
 
 
 @dataclass(frozen=True)
+class ModelClassInferenceStats:
+    requests: int
+    batches: int
+    max_batch_size: int
+    total_inference_seconds: float
+
+    @property
+    def mean_batch_size(self) -> float:
+        if self.batches == 0:
+            return 0.0
+        return self.requests / self.batches
+
+
+@dataclass(frozen=True)
 class GpuInferenceStats:
     requests: int
     batches: int
@@ -60,6 +74,12 @@ class GpuInferenceStats:
     total_gather_seconds: float
     total_inference_seconds: float
     total_dispatch_seconds: float
+
+    # Per-model-class breakdown (e.g. training vs current/historical opponents)
+    # used to measure batch fragmentation across models.
+    by_model_class: dict[str, ModelClassInferenceStats] = field(
+        default_factory=dict
+    )
 
     @property
     def mean_batch_size(self) -> float:

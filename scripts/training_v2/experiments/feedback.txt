@@ -1,0 +1,382 @@
+I've gone through the training v2 implementation, the PPO algorithm, the model architecture, the reward functions and the actual W&B exports up to iteration 3790.
+
+I've excluded the failed continuation after iteration 3300 and used the corrected run for that period.
+
+My main conclusion is that you're spending an enormous amount of computation for relatively little learning, and I wouldn't continue the current experiment unchanged.
+
+There are opportunities to improve both computational efficiency and learning efficiency. I think the latter is particularly interesting here.
+1. How bad is it actually?
+I reconstructed the training history from combined_training.csv.
+Metric	Total
+Recorded training time	91.6 hours
+Battles played	3,952,384
+Decisions collected	103,602,452
+Best initial win rate against SimpleHeuristics¹	47.8%
+Best recent win rate against SimpleHeuristics	60.5%
+¹ Member 1, averaged over its first 200 recorded iterations.
+
+Those timings exclude evaluation, discarded training attempts and downtime.
+
+Almost four million battles to gain 13 percentage points against a relatively simple heuristic bot. I understand your frustration.
+Learning progression
+I've aggregated the training win rates against SimpleHeuristics over 200-iteration windows.
+Iterations	Model 1	Model 2	Model 3	Model 4
+1001–1200	47.8%	46.5%	—	—
+1601–1800	49.8%	50.1%	49.4%	52.5%
+1801–2000	50.5%	50.6%	51.6%	50.1%
+2201–2400	50.3%	51.9%	50.3%	50.8%
+2601–2800	54.0%	53.9%	54.9%	54.2%
+2801–3000	54.9%	55.5%	55.6%	55.3%
+3001–3200	57.3%	56.0%	55.7%	54.2%
+3201–3400	58.7%	58.6%	56.7%	56.6%
+3401–3600	59.9%	57.7%	56.0%	55.8%
+3601–3790²	60.5%	57.6%	57.6%	56.9%
+² Model 4 ends at 3787.
+
+The models are undeniably learning. However, the recent progression is particularly concerning.
+
+Since settling on the latest learning rate:
+Iterations	Model 1
+3461–3570	59.55%
+3571–3680	60.30%
+3681–3790	60.39%
+That's 14.6 hours of population training for an observed improvement of 0.84 percentage points, which is small enough that I can't confidently distinguish it from statistical noise.
+
+I wouldn't declare convergence yet, but I wouldn't bet another four days on the current configuration either.
+2. Where your computation actually goes
+Looking at iterations 3461 onward, with your latest hyperparameters:
+Operation	Average per model	Share
+Rollout collection	31.46 s	78.9%
+PPO update	8.28 s	20.8%
+Other overhead	0.12 s	0.3%
+Total	39.85 s	100%
+And because you're training four models sequentially:
+Training budget	Current configuration
+One population iteration	2 min 39 s
+100 iterations	4 h 26 min
+500 iterations	22 h 8 min
+1,000 iterations	44 h 17 min
+Excluding evaluations and round transitions.
+
+Even if I magically made your entire PPO implementation instantaneous, you would only get a 1.27× speedup.
+
+That's useful to establish before spending a weekend optimizing PyTorch.
+The elephant in the room — population size
+You're currently training four models independently, each collecting its own trajectories and performing its own gradient updates.
+
+Since iteration 3000, you're effectively conducting four reward-function experiments simultaneously.
+Model	Outcome	Own HP	Enemy damage	Recent WR
+1	0%	50%	50%	60.1%
+2	25%	37.5%	37.5%	57.4%
+3	50%	25%	25%	57.0%
+4	100%	0%	0%	56.4%
+Model 1 also performs better against the population itself.
+Opponent	Model 1	Model 2	Model 3	Model 4
+Current population	50.7%	47.1%	46.7%	45.6%
+Historical population	55.4%	53.4%	52.6%	52.1%
+Given your hardware constraints, I would stop training models 2, 3 and 4.
+
+Keep their checkpoints as opponents.
+
+You have already obtained useful experimental evidence about your reward functions, even if a single run per configuration cannot establish a definitive winner.
+
+Your trainer already supports single-member self-play, including frozen snapshots and historical opponents. There's even a dedicated unit test for it.
+
+That gives you approximately 4× more updates for your strongest model per hour, assuming similar per-member timings. You sacrifice some opponent diversity, which can partially be preserved through frozen checkpoints.
+3. Your rollouts are unnecessarily expensive to process
+Even assuming Showdown SDK is absolutely perfect, I see several opportunities inside train_population.py.
+A. GPU batching fragmentation
+Your default configuration is:
+workers=20
+battle_lanes=7
+gpu_batch_size=96
+gpu_batch_wait_ms=1.0
+
+That's 140 concurrent battle lanes.
+
+However, your inference broker contains this:
+by_model.setdefault(request.model_key, []).append(request)
+
+for model_key, model_requests in by_model.items():
+
+The incoming batch is split according to which neural network must perform the inference.
+
+You potentially have:
+- One active training model.
+- Three current opponents.
+- Ten historical opponents.
+So a batch of 96 requests could become something like:
+Model	Requests
+Training model	52
+Current opponent 1	8
+Current opponent 2	7
+Current opponent 3	6
+Historical opponents	23 distributed across 10 models
+That's an illustrative distribution, but the fragmentation is real.
+
+You could end up executing numerous tiny transformer forward passes sequentially on your GPU.
+
+This is my primary computational optimization hypothesis.
+
+Your existing W&B logging already records gpu_inference/mean_batch_size, calculated after that split. Unfortunately, those metrics aren't included in the exported CSVs, so I cannot quantify the actual impact yet.
+
+I'd benchmark a historical pool of three opponents instead of ten, rotating the selected opponents between rounds to preserve diversity.
+B. Static allocation of battles
+Your workers receive a predetermined number of battles, which are further divided between lanes.
+
+Each lane completes its assigned battles sequentially.
+
+Imagine three lanes:
+Lane	Battle 1	Battle 2	Battle 3	Total turns
+A	12	16	15	43
+B	20	18	22	60
+C	35	47	38	120
+Lane A finishes and sits idle while lane C continues playing.
+
+Towards the end of each rollout, concurrency decreases, GPU batches shrink and throughput deteriorates.
+
+I'd replace this with a shared queue of remaining battles so that any available lane immediately starts another battle.
+C. Temporary files between workers
+Your rollout workers serialize their trajectories, and the parent process subsequently does:
+worker_rollout = torch.load(
+    output_path, map_location="cpu", weights_only=False
+)
+
+Then concatenates every worker's rollout.
+
+You're already using shared memory for inference. I'd investigate extending that approach to trajectory collection.
+
+However, I'd profile serialization before implementing this. The potential gain is currently unknown.
+4. Why learning itself is so slow
+This is where I think the most interesting improvements lie.
+A. Your HP reward is still sparse
+You describe HP-based rewards as providing a denser learning signal, which is true in terms of the information contained in the final score.
+
+However, looking at ppo.py:
+reward = terminal_reward if is_terminal else zero
+
+Your agent receives zero intermediate rewards throughout the entire battle.
+
+Your HP reward is a continuous terminal reward.
+
+Imagine a battle where the agent:
+1. Correctly switches into an immunity.
+2. Correctly predicts an enemy switch.
+3. Uses a super-effective move.
+4. Makes a terrible switch.
+5. Loses its strongest Pokémon.
+6. Eventually loses the battle.
+All these decisions ultimately receive information from the same terminal result, mediated by your critic and GAE.
+
+Your critic needs to figure out which individual decisions contributed to the defeat.
+
+And your current critic performance is:
+Model	Explained variance
+HP-only	0.385
+Mostly HP	0.210
+Balanced	0.117
+Outcome-only	0.065
+The outcome-only critic explains roughly 6.5% of the variance in its return targets.
+
+That is a difficult foundation for efficient policy learning.
+What I'd experiment with
+Potential-based reward shaping using the HP differential.
+
+Define:
+\[
+\Phi(s)=\frac{HP_{\text{own}}-HP_{\text{enemy}}}{2}
+\]
+Then:
+\[
+r_t=R_t+\gamma\Phi(s_{t+1})-\Phi(s_t)
+\]
+With appropriate terminal handling.
+
+Interestingly, your existing HP-only reward is already:
+\[
+R_{\text{HP}}=0.5+\frac{HP_{\text{own}}-HP_{\text{enemy}}}{2}
+\]
+With your current \(\gamma=1\), you can redistribute the HP differential across turns while preserving the total battle reward, accounting for the initial and terminal offsets.
+
+That would give the critic intermediate feedback whenever meaningful damage is dealt or received.
+
+There is an important caveat. With an exact critic, potential-based shaping can leave the advantages unchanged. The benefit here would come from making the value function easier to approximate with your imperfect critic. It's an experiment, not a guaranteed improvement.
+B. You're asking the model to rediscover the Pokémon type chart
+I inspected your tensorizer.
+
+You already provide quite a lot of useful information:
+- Pokémon types.
+- Move types.
+- Base power.
+- Accuracy.
+- Move categories.
+- Stats and stat changes.
+- Historical effectiveness of attacks.
+But I couldn't find explicit prospective effectiveness for each available move against the current opponent.
+
+For example, the model receives information equivalent to:
+move_type = "Electric"
+enemy_types = ["Water", "Flying"]
+base_power = 95
+
+And must learn that this particular combination is exceptionally good.
+
+Then it has to generalize this across every other combination, accounting for abilities, stats, immunities and the rest of the battle.
+
+You're spending precious RL samples learning deterministic relationships that are already known.
+
+I'd add the following features, using public information only:
+Feature	Priority
+Type effectiveness against active opponent	Very high
+STAB multiplier	Very high
+Estimated damage as a fraction of enemy HP	Very high
+Estimated knockout probability	High
+Speed advantage estimate	High
+Expected incoming damage for each switch	High
+Entry hazard damage for each switch	Medium
+Ideally, reuse Showdown's existing mechanics wherever practical.
+
+This is particularly valuable for your project because you have limited compute and an extremely information-rich environment.
+
+There is little scientific benefit in spending millions of battles discovering that Thunderbolt is good against Gyarados unless learning those rules from scratch is itself your objective.
+C. Your architecture could generalize better between moves
+This is another interesting finding.
+
+In encoders.py, you flatten move information:
+moves_emb = moves_emb.flatten(start_dim=-2)
+
+move_types = move_types.flatten(start_dim=-2)
+move_categories = move_categories.flatten(start_dim=-2)
+move_numeric = move_numeric.flatten(start_dim=-2)
+
+And in model.py:
+self.move_policy_head = nn.Linear(d_model, 4)
+self.switch_policy_head = nn.Linear(d_model, 1)
+
+You've already done something clever with switches. Every Pokémon token is scored through a shared switch head.
+
+But moves still use four separate outputs from a global representation.
+
+This means that learning to use Thunderbolt in slot 1 doesn't automatically transfer perfectly to Thunderbolt in slot 3.
+
+I'd apply the same principle you already use for switches to moves.
+#chatgpt-mermaid-_r_286_{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,Segoe UI,Helvetica,Apple Color Emoji,Arial,sans-serif,Segoe UI Emoji,Segoe UI Symbol;font-size:16px;fill:rgb(237, 237, 237);}@keyframes edge-animation-frame{from{stroke-dashoffset:0;}}@keyframes dash{to{stroke-dashoffset:0;}}#chatgpt-mermaid-_r_286_ .edge-animation-slow{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 50s linear infinite;stroke-linecap:round;}#chatgpt-mermaid-_r_286_ .edge-animation-fast{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 20s linear infinite;stroke-linecap:round;}#chatgpt-mermaid-_r_286_ .error-icon{fill:rgb(48, 48, 48);}#chatgpt-mermaid-_r_286_ .error-text{fill:rgb(237, 237, 237);stroke:rgb(237, 237, 237);}#chatgpt-mermaid-_r_286_ .edge-thickness-normal{stroke-width:1px;}#chatgpt-mermaid-_r_286_ .edge-thickness-thick{stroke-width:3.5px;}#chatgpt-mermaid-_r_286_ .edge-pattern-solid{stroke-dasharray:0;}#chatgpt-mermaid-_r_286_ .edge-thickness-invisible{stroke-width:0;fill:none;}#chatgpt-mermaid-_r_286_ .edge-pattern-dashed{stroke-dasharray:3;}#chatgpt-mermaid-_r_286_ .edge-pattern-dotted{stroke-dasharray:2;}#chatgpt-mermaid-_r_286_ .marker{fill:rgb(175, 175, 175);stroke:rgb(175, 175, 175);}#chatgpt-mermaid-_r_286_ .marker.cross{stroke:rgb(175, 175, 175);}#chatgpt-mermaid-_r_286_ svg{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,Segoe UI,Helvetica,Apple Color Emoji,Arial,sans-serif,Segoe UI Emoji,Segoe UI Symbol;font-size:16px;}#chatgpt-mermaid-_r_286_ p{margin:0;}#chatgpt-mermaid-_r_286_ .label{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,Segoe UI,Helvetica,Apple Color Emoji,Arial,sans-serif,Segoe UI Emoji,Segoe UI Symbol;color:rgb(237, 237, 237);}#chatgpt-mermaid-_r_286_ .cluster-label text{fill:rgb(237, 237, 237);}#chatgpt-mermaid-_r_286_ .cluster-label span{color:rgb(237, 237, 237);}#chatgpt-mermaid-_r_286_ .cluster-label span p{background-color:transparent;}#chatgpt-mermaid-_r_286_ .label text,#chatgpt-mermaid-_r_286_ span{fill:rgb(237, 237, 237);color:rgb(237, 237, 237);}#chatgpt-mermaid-_r_286_ .node rect,#chatgpt-mermaid-_r_286_ .node circle,#chatgpt-mermaid-_r_286_ .node ellipse,#chatgpt-mermaid-_r_286_ .node polygon,#chatgpt-mermaid-_r_286_ .node path{fill:rgb(9, 23, 44);stroke:rgb(31, 78, 148);stroke-width:1px;}#chatgpt-mermaid-_r_286_ .rough-node .label text,#chatgpt-mermaid-_r_286_ .node .label text,#chatgpt-mermaid-_r_286_ .image-shape .label,#chatgpt-mermaid-_r_286_ .icon-shape .label{text-anchor:middle;}#chatgpt-mermaid-_r_286_ .node .katex path{fill:#000;stroke:#000;stroke-width:1px;}#chatgpt-mermaid-_r_286_ .rough-node .label,#chatgpt-mermaid-_r_286_ .node .label,#chatgpt-mermaid-_r_286_ .image-shape .label,#chatgpt-mermaid-_r_286_ .icon-shape .label{text-align:center;}#chatgpt-mermaid-_r_286_ .node.clickable{cursor:pointer;}#chatgpt-mermaid-_r_286_ .root .anchor path{fill:rgb(175, 175, 175)!important;stroke-width:0;stroke:rgb(175, 175, 175);}#chatgpt-mermaid-_r_286_ .arrowheadPath{fill:rgb(175, 175, 175);}#chatgpt-mermaid-_r_286_ .edgePath .path{stroke:rgb(175, 175, 175);stroke-width:1px;}#chatgpt-mermaid-_r_286_ .flowchart-link{stroke:rgb(175, 175, 175);fill:none;}#chatgpt-mermaid-_r_286_ .edgeLabel{background-color:rgb(0, 0, 0);text-align:center;}#chatgpt-mermaid-_r_286_ .edgeLabel p{background-color:rgb(0, 0, 0);}#chatgpt-mermaid-_r_286_ .edgeLabel rect{opacity:0.5;background-color:rgb(0, 0, 0);fill:rgb(0, 0, 0);}#chatgpt-mermaid-_r_286_ .labelBkg{background-color:rgba(0, 0, 0, 0.5);}#chatgpt-mermaid-_r_286_ .cluster rect{fill:rgb(48, 48, 48);stroke:rgba(255, 255, 255, 0.15);stroke-width:1px;}#chatgpt-mermaid-_r_286_ .cluster text{fill:rgb(237, 237, 237);}#chatgpt-mermaid-_r_286_ .cluster span{color:rgb(237, 237, 237);}#chatgpt-mermaid-_r_286_ div.mermaidTooltip{position:absolute;text-align:center;max-width:200px;padding:2px;font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,Segoe UI,Helvetica,Apple Color Emoji,Arial,sans-serif,Segoe UI Emoji,Segoe UI Symbol;font-size:12px;background:rgb(48, 48, 48);border:1px solid rgba(255, 255, 255, 0.15);border-radius:2px;pointer-events:none;z-index:100;}#chatgpt-mermaid-_r_286_ .flowchartTitleText{text-anchor:middle;font-size:18px;fill:rgb(237, 237, 237);}#chatgpt-mermaid-_r_286_ rect.text{fill:none;stroke-width:0;}#chatgpt-mermaid-_r_286_ .icon-shape,#chatgpt-mermaid-_r_286_ .image-shape{background-color:rgb(0, 0, 0);text-align:center;}#chatgpt-mermaid-_r_286_ .icon-shape p,#chatgpt-mermaid-_r_286_ .image-shape p{background-color:rgb(0, 0, 0);padding:2px;}#chatgpt-mermaid-_r_286_ .icon-shape .label rect,#chatgpt-mermaid-_r_286_ .image-shape .label rect{opacity:0.5;background-color:rgb(0, 0, 0);fill:rgb(0, 0, 0);}#chatgpt-mermaid-_r_286_ .label-icon{display:inline-block;height:1em;overflow:visible;vertical-align:-0.125em;}#chatgpt-mermaid-_r_286_ .node .label-icon path{fill:currentColor;stroke:revert;stroke-width:revert;}#chatgpt-mermaid-_r_286_ .node .neo-node{stroke:rgb(31, 78, 148);}#chatgpt-mermaid-_r_286_ [data-look="neo"].node rect,#chatgpt-mermaid-_r_286_ [data-look="neo"].cluster rect,#chatgpt-mermaid-_r_286_ [data-look="neo"].node polygon{stroke:url(#chatgpt-mermaid-_r_286_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-_r_286_ [data-look="neo"].swimlane.cluster rect{filter:none;}#chatgpt-mermaid-_r_286_ [data-look="neo"].node path{stroke:url(#chatgpt-mermaid-_r_286_-gradient);stroke-width:1px;}#chatgpt-mermaid-_r_286_ [data-look="neo"].node .outer-path{filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-_r_286_ [data-look="neo"].node .neo-line path{stroke:rgb(31, 78, 148);filter:none;}#chatgpt-mermaid-_r_286_ [data-look="neo"].node circle{stroke:url(#chatgpt-mermaid-_r_286_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-_r_286_ [data-look="neo"].node circle .state-start{fill:#000000;}#chatgpt-mermaid-_r_286_ [data-look="neo"].icon-shape .icon{fill:url(#chatgpt-mermaid-_r_286_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-_r_286_ [data-look="neo"].icon-shape .icon-neo path{stroke:url(#chatgpt-mermaid-_r_286_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-_r_286_ .node text{font-size:14px;font-weight:600;letter-spacing:normal;fill:rgb(153, 206, 255);}#chatgpt-mermaid-_r_286_ .edgeLabels text{font-size:13px;font-weight:600;letter-spacing:-0.08px;fill:rgb(153, 206, 255);}#chatgpt-mermaid-_r_286_ .node tspan[font-weight="normal"],#chatgpt-mermaid-_r_286_ .edgeLabels tspan[font-weight="normal"]{font-weight:600;}#chatgpt-mermaid-_r_286_ .edgeLabel .label rect{opacity:1;rx:13px;ry:13px;fill:rgb(0, 14, 26);stroke:rgb(26, 62, 95);stroke-width:1px;}#chatgpt-mermaid-_r_286_ .node rect,#chatgpt-mermaid-_r_286_ .node circle,#chatgpt-mermaid-_r_286_ .node ellipse,#chatgpt-mermaid-_r_286_ .node polygon,#chatgpt-mermaid-_r_286_ .node path{fill:rgb(0, 40, 77);stroke:rgba(255, 255, 255, 0.1);stroke-width:1px;}#chatgpt-mermaid-_r_286_ .node rect{rx:16px;ry:16px;}#chatgpt-mermaid-_r_286_ .mermaid-decision .label-container{fill:rgb(0, 14, 26);stroke:rgb(26, 62, 95);stroke-dasharray:2px,2px;}#chatgpt-mermaid-_r_286_ .edgePaths .flowchart-link{stroke:rgb(175, 175, 175);stroke-width:1px;stroke-linecap:round;stroke-linejoin:round;}#chatgpt-mermaid-_r_286_ .marker{fill:rgb(175, 175, 175);stroke:rgb(175, 175, 175);}#chatgpt-mermaid-_r_286_ :root{--mermaid-font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,Segoe UI,Helvetica,Apple Color Emoji,Arial,sans-serif,Segoe UI Emoji,Segoe UI Symbol;}Battle stateTransformerBattle contextFour available movesShared move encoderShared move scoring headFour move logitsSix Pokémon tokensShared switch scoring headSix switch logitsMasked action distribution
+
+
+
+
+Each move would be evaluated using the same function:
+\[
+\text{score}_i=f_\theta(\text{battle context},\text{move}_i)
+\]
+This introduces a very useful inductive bias. The model learns how to evaluate a move independently of its position in the moveset.
+
+Of the architectural changes, this is the one I'd prioritize.
+
+It would require a new or adapted policy head and some retraining, so I'd reserve it for the next experiment.
+5. Are your PPO hyperparameters bad?
+Honestly, your latest configuration looks reasonably healthy.
+Hyperparameter	Current	My assessment
+Learning rate	7.5e-5	Keep
+Epochs	2	Keep
+Minibatch size	352	Benchmark
+Clip epsilon	0.2	Keep
+Entropy coefficient	0.001	Keep initially
+Gamma	1	Keep
+GAE lambda	0.98	Experiment
+KL target	0.02	Keep
+KL ratio threshold	1.5	Keep
+Rollout battles	512	Experiment
+Recent diagnostics for model 1:
+Metric	Value
+Approximate KL	0.0111
+Clip fraction	5.47%
+Early stopping	0%
+Entropy	0.323
+Explained variance	0.385
+There is no obvious sign of catastrophic PPO instability anymore.
+
+I agree with the early-stopping fix you implemented.
+
+I also wouldn't immediately increase the learning rate again given what happened after iteration 3300.
+Two hyperparameters worth experimenting with
+Rollout battles — 512 → 256
+
+You're currently collecting approximately 13,400 decisions before each PPO update.
+
+Smaller rollouts would allow more frequent policy refreshes. They would also introduce more gradient noise and fewer minibatch updates per rollout.
+
+I'd compare them on improvement per hour, keeping the other parameters identical.
+
+GAE lambda — 0.98 → 0.95
+
+Your average battle lasts approximately 26 decisions.
+
+The contribution of a terminal TD residual to an advantage 25 decisions earlier is approximately:
+Lambda	Remaining weight
+0.99	77.8%
+0.98	60.3%
+0.95	27.7%
+0.90	7.2%
+A lower lambda would reduce variance but increase reliance on the critic.
+
+Given your current explained variance, I'd test this after improving the critic or reward shaping. I wouldn't blindly lower it today.
+6. What I would actually do with your PC
+I'd separate changes that can benefit your existing checkpoint from changes requiring another training generation.
+Phase 1 — Exploit the existing model
+Setting	Current	Proposed
+Active population	4	1
+Historical pool	10	3–4
+Rollout battles	512	512 initially
+Learning rate	7.5e-5	7.5e-5
+PPO epochs	2	2
+Reward	Mixed population	HP-only
+Evaluation interval	50	100
+Evaluation history limit	8	3
+I'd fork model 1 into a separate training run, preserving your existing population and checkpoints.
+
+Be careful here because changing the population size directly on the existing run could interfere with its saved scheduler state. A fresh run initialized from model 1 also resets optimizer state unless you explicitly migrate it.
+Estimated training budget
+Assuming unchanged per-member throughput:
+Budget	Current	Single model
+1 hour	23 iterations	91 iterations
+4 hours	90 iterations	365 iterations
+8 hours	181 iterations	730 iterations
+24 hours	542 iterations	2,189 iterations
+Those estimates exclude evaluation and any additional gains from inference batching.
+
+I'd give that experiment one night, with a fixed evaluation benchmark before and after.
+Phase 2 — Improve throughput
+In order of priority:
+1. Measure GPU inference batch sizes and model fragmentation.
+2. Implement dynamic battle allocation between lanes.
+3. Benchmark fewer historical opponents.
+4. Benchmark 256 versus 512 rollout battles.
+5. Profile trajectory serialization.
+6. Vectorize the Python GAE implementation.
+Phase 3 — Improve sample efficiency
+For the next architecture revision:
+1. Explicit move effectiveness and STAB.
+2. Shared move-scoring head.
+3. Estimated damage features.
+4. Intermediate HP-based reward shaping.
+5. Better critic pretraining from recorded battle outcomes.
+7. My overall assessment
+Potential improvement	Expected impact	Confidence
+Train a single model	~4× more updates/hour	Very high
+Reduce inference fragmentation	Potentially substantial	Medium
+Dynamic battle allocation	Moderate	Medium
+Explicit Pokémon mechanics features	Potentially substantial learning gain	Medium-high
+Shared move-scoring head	Potentially substantial learning gain	Medium-high
+Intermediate reward shaping	Uncertain learning gain	Medium
+Further PPO hyperparameter tuning	Limited to moderate	Medium
+Rewrite PPO in Rust	Limited overall speedup	High
+I think you've reached the point where the biggest limitation is the amount of knowledge your neural network has to acquire through reinforcement learning alone.
+
+You have already implemented behavior cloning, privileged critics, historical self-play, transformers and population training. That's a fairly sophisticated pipeline.
+
+But you're using it to learn a game containing an enormous amount of deterministic, readily available domain knowledge, while simultaneously training four independent agents on a single consumer GPU.
+
+I'd concentrate the computation on your strongest agent now, and make the next generation of the architecture considerably more Pokémon-aware.
+
+I haven't modified the repository or run new training. The numerical findings come from your exported experiments, and the proposed performance improvements beyond reducing population size still need benchmarking on your hardware.

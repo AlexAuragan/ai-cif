@@ -50,6 +50,30 @@ ITERATION_RE = re.compile(
     r"overhead=(?P<overhead_seconds>-?[\d.]+)s\)"
 )
 
+STATS_PREFIX = "population_stats "
+
+# Per-iteration GPU inference stats printed by the trainer after each update.
+GPU_STAT_FIELDS = (
+    "gpu_requests",
+    "gpu_batches",
+    "gpu_mean_batch_size",
+    "gpu_max_batch_size",
+    "gpu_seconds",
+    "gpu_batch_wait_seconds",
+    "gpu_gather_seconds",
+    "gpu_dispatch_seconds",
+    "gpu_training_requests",
+    "gpu_training_batches",
+    "gpu_training_mean_batch_size",
+    "gpu_current_requests",
+    "gpu_current_batches",
+    "gpu_current_mean_batch_size",
+    "gpu_historical_requests",
+    "gpu_historical_batches",
+    "gpu_historical_mean_batch_size",
+)
+GPU_MEDIAN_FIELDS = tuple(f"median_{field}" for field in GPU_STAT_FIELDS)
+
 # Diamond-era config that reached ~30 battles/s: 25 workers x 10 lanes = 250
 # concurrent slots, gpu_batch_size 32, gpu_batch_wait_ms 0.5, rollout_battles
 # 1000, epochs 6, minibatch 256. The stage-4 defaults after the runtime sweep
@@ -123,6 +147,7 @@ ROW_FIELDS = [
     "mean_overhead_seconds",
     "battles_per_second",
     "rollout_battles_per_second",
+    *GPU_MEDIAN_FIELDS,
     "error",
 ]
 
@@ -886,19 +911,78 @@ def _run_trial(
     return returncode, time.perf_counter() - start, timed_out
 
 
+GPU_OVERALL_FIELDS = {
+    "requests": "gpu_requests",
+    "batches": "gpu_batches",
+    "mean_batch_size": "gpu_mean_batch_size",
+    "max_batch_size": "gpu_max_batch_size",
+    "seconds": "gpu_seconds",
+    "batch_wait_seconds": "gpu_batch_wait_seconds",
+    "gather_seconds": "gpu_gather_seconds",
+    "dispatch_seconds": "gpu_dispatch_seconds",
+}
+
+
+def _parse_stats_lines(text: str) -> dict[tuple[int, int], dict[str, float]]:
+    by_key: dict[tuple[int, int], dict[str, float]] = {}
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith(STATS_PREFIX):
+            continue
+        try:
+            payload = json.loads(stripped[len(STATS_PREFIX) :])
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        try:
+            key = (int(payload["model"]), int(payload["population_step"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        gpu = payload.get("gpu_inference")
+        if not isinstance(gpu, dict):
+            continue
+
+        flat: dict[str, float] = {}
+        for source, field in GPU_OVERALL_FIELDS.items():
+            value = gpu.get(source)
+            if isinstance(value, (int, float)):
+                flat[field] = float(value)
+
+        by_class = gpu.get("by_model_class")
+        if isinstance(by_class, dict):
+            for model_class in ("training", "current", "historical"):
+                class_stats = by_class.get(model_class)
+                if not isinstance(class_stats, dict):
+                    continue
+                for source in ("requests", "batches", "mean_batch_size"):
+                    value = class_stats.get(source)
+                    if isinstance(value, (int, float)):
+                        flat[f"gpu_{model_class}_{source}"] = float(value)
+
+        by_key[key] = flat
+
+    return by_key
+
+
 def _parse_iterations(text: str) -> list[dict[str, float | int]]:
+    stats_by_key = _parse_stats_lines(text)
     iterations: list[dict[str, float | int]] = []
     for match in ITERATION_RE.finditer(text):
+        member = int(match.group("member"))
+        step = int(match.group("step"))
         iterations.append(
             {
-                "member": int(match.group("member")),
-                "step": int(match.group("step")),
+                "member": member,
+                "step": step,
                 "updates": int(match.group("updates")),
                 "round": int(match.group("round")),
                 "step_seconds": float(match.group("step_seconds")),
                 "rollout_seconds": float(match.group("rollout_seconds")),
                 "ppo_seconds": float(match.group("ppo_seconds")),
                 "overhead_seconds": float(match.group("overhead_seconds")),
+                **stats_by_key.get((member, step), {}),
             }
         )
     return iterations
@@ -945,6 +1029,7 @@ def _metrics(
             "mean_overhead_seconds": "",
             "battles_per_second": "",
             "rollout_battles_per_second": "",
+            **{field: "" for field in GPU_MEDIAN_FIELDS},
         }
 
     def aggregate(field: str) -> tuple[float, float]:
@@ -961,7 +1046,7 @@ def _metrics(
     rollout_bps = (
         round(rollout_battles / med_rollout, 4) if med_rollout > 0 else ""
     )
-    return {
+    metrics: dict[str, Any] = {
         "iteration_count": len(iterations),
         "steady_iteration_count": len(steady),
         "median_step_seconds": round(med_step, 4),
@@ -975,6 +1060,14 @@ def _metrics(
         "battles_per_second": battles_per_second,
         "rollout_battles_per_second": rollout_bps,
     }
+    for field in GPU_STAT_FIELDS:
+        values = [
+            float(item[field]) for item in steady if field in item
+        ]
+        metrics[f"median_{field}"] = (
+            round(statistics.median(values), 4) if values else ""
+        )
+    return metrics
 
 
 def _tail(path: Path, limit: int = 8) -> str:

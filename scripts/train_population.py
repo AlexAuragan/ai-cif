@@ -81,6 +81,7 @@ from scripts.utils.config import (
 )
 from scripts.utils.gpu import (
     GpuInferenceStats,
+    ModelClassInferenceStats,
     SharedBattleBuffer,
     WorkerInferenceStats,
 )
@@ -995,6 +996,11 @@ class PopulationGpuInferenceBroker:
         self._total_inference_seconds = 0.0
         self._total_dispatch_seconds = 0.0
 
+        self._class_requests: dict[str, int] = {}
+        self._class_batches: dict[str, int] = {}
+        self._class_max_batch_size: dict[str, int] = {}
+        self._class_inference_seconds: dict[str, float] = {}
+
     def set_training_model(self, model: BattleModel) -> None:
         # The caller only switches models between fully awaited rollout/eval phases.
         self.models[TRAINING_MODEL_KEY] = model
@@ -1031,9 +1037,25 @@ class PopulationGpuInferenceBroker:
             self._total_gather_seconds = 0.0
             self._total_inference_seconds = 0.0
             self._total_dispatch_seconds = 0.0
+            self._class_requests.clear()
+            self._class_batches.clear()
+            self._class_max_batch_size.clear()
+            self._class_inference_seconds.clear()
 
     def snapshot_stats(self) -> GpuInferenceStats:
         with self._stats_lock:
+            by_model_class = {
+                model_class: ModelClassInferenceStats(
+                    requests=self._class_requests[model_class],
+                    batches=self._class_batches[model_class],
+                    max_batch_size=self._class_max_batch_size[model_class],
+                    total_inference_seconds=self._class_inference_seconds[
+                        model_class
+                    ],
+                )
+                for model_class in self._class_batches
+            }
+
             return GpuInferenceStats(
                 requests=self._requests,
                 batches=self._batches,
@@ -1042,6 +1064,7 @@ class PopulationGpuInferenceBroker:
                 total_gather_seconds=self._total_gather_seconds,
                 total_inference_seconds=self._total_inference_seconds,
                 total_dispatch_seconds=self._total_dispatch_seconds,
+                by_model_class=by_model_class,
             )
 
     def _run(self) -> None:
@@ -1167,6 +1190,7 @@ class PopulationGpuInferenceBroker:
 
             dispatch_seconds = perf_counter() - dispatch_start
             count = len(model_requests)
+            model_class = model_key.split("/", 1)[0]
 
             with self._stats_lock:
                 self._requests += count
@@ -1177,6 +1201,20 @@ class PopulationGpuInferenceBroker:
                 self._total_gather_seconds += gather_seconds
                 self._total_inference_seconds += inference_seconds
                 self._total_dispatch_seconds += dispatch_seconds
+
+                self._class_requests[model_class] = (
+                    self._class_requests.get(model_class, 0) + count
+                )
+                self._class_batches[model_class] = (
+                    self._class_batches.get(model_class, 0) + 1
+                )
+                self._class_max_batch_size[model_class] = max(
+                    self._class_max_batch_size.get(model_class, 0), count
+                )
+                self._class_inference_seconds[model_class] = (
+                    self._class_inference_seconds.get(model_class, 0.0)
+                    + inference_seconds
+                )
 
     def _send_errors(
         self, requests: list[PopulationInferenceRequest], error_text: str
@@ -3069,6 +3107,68 @@ def _training_group_log_data(
     return log_data
 
 
+def _model_class_inference_log_data(
+    stats: GpuInferenceStats,
+) -> dict[str, float | int]:
+    log_data: dict[str, float | int] = {}
+
+    for model_class, class_stats in stats.by_model_class.items():
+        class_prefix = f"gpu_inference/by_model_class/{model_class}"
+        log_data[f"{class_prefix}/requests"] = class_stats.requests
+        log_data[f"{class_prefix}/batches"] = class_stats.batches
+        log_data[f"{class_prefix}/mean_batch_size"] = (
+            class_stats.mean_batch_size
+        )
+        log_data[f"{class_prefix}/max_batch_size"] = (
+            class_stats.max_batch_size
+        )
+        log_data[f"{class_prefix}/seconds"] = (
+            class_stats.total_inference_seconds
+        )
+
+    return log_data
+
+
+def _print_population_stats(
+    *,
+    member_index: int,
+    population_step: int,
+    stats: GpuInferenceStats,
+) -> None:
+    print(
+        "population_stats "
+        + json.dumps(
+            {
+                "model": member_index,
+                "population_step": population_step,
+                "gpu_inference": {
+                    "requests": stats.requests,
+                    "batches": stats.batches,
+                    "mean_batch_size": stats.mean_batch_size,
+                    "max_batch_size": stats.max_batch_size,
+                    "seconds": stats.total_inference_seconds,
+                    "batch_wait_seconds": stats.total_batch_wait_seconds,
+                    "gather_seconds": stats.total_gather_seconds,
+                    "dispatch_seconds": stats.total_dispatch_seconds,
+                    "by_model_class": {
+                        model_class: {
+                            "requests": class_stats.requests,
+                            "batches": class_stats.batches,
+                            "mean_batch_size": class_stats.mean_batch_size,
+                            "max_batch_size": class_stats.max_batch_size,
+                            "seconds": class_stats.total_inference_seconds,
+                        }
+                        for model_class, class_stats in (
+                            stats.by_model_class.items()
+                        )
+                    },
+                },
+            },
+            sort_keys=True,
+        )
+    )
+
+
 def _training_log_data(
     *,
     member_index: int,
@@ -3137,6 +3237,15 @@ def _training_log_data(
         "gpu_inference/requests_per_inference_second": (
             rollout_inference_stats.requests_per_inference_second
         ),
+        "gpu_inference/batch_wait_seconds": (
+            rollout_inference_stats.total_batch_wait_seconds
+        ),
+        "gpu_inference/gather_seconds": (
+            rollout_inference_stats.total_gather_seconds
+        ),
+        "gpu_inference/dispatch_seconds": (
+            rollout_inference_stats.total_dispatch_seconds
+        ),
         "optimizer/learning_rate": learning_rate,
         "battle/own_hp_fraction": (
             sum(item.own_hp_fraction for item in reward_breakdowns)
@@ -3203,6 +3312,7 @@ def _training_log_data(
             opponent_choices=opponent_choices,
         )
     )
+    log_data.update(_model_class_inference_log_data(rollout_inference_stats))
 
     return log_data
 
@@ -3442,6 +3552,11 @@ async def train_member_block(
                     f"(rollout={rollout_seconds:.1f}s, "
                     f"ppo={ppo_seconds:.1f}s, "
                     f"overhead={overhead_seconds:.1f}s)"
+                )
+                _print_population_stats(
+                    member_index=member_index,
+                    population_step=iteration,
+                    stats=rollout_inference_stats,
                 )
 
             # Round-boundary checkpoint is the immutable opponent snapshot used
