@@ -12,6 +12,7 @@ import random
 import shutil
 import tempfile
 import threading
+from collections import deque
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ProcessPoolExecutor
 from copy import copy
@@ -1503,13 +1504,27 @@ async def collect_trajectories(
     fmt: str,
     team_generator_1: BaseTeamGenerator | None,
     team_generator_2: BaseTeamGenerator | None,
-    opponent_choices: list[OpponentChoice],
+    opponent_choices: list[OpponentChoice] | deque[OpponentChoice],
     reward_config: RewardConfig,
 ) -> list[Trajectory]:
     trajectories: list[Trajectory] = []
     discarded_battles = 0
 
-    for choice in opponent_choices:
+    # Rollout lanes share a queue of remaining battles so a lane that finishes
+    # a short battle immediately picks up the next one instead of idling while
+    # lanes with long battles drain their preassigned share.
+    if isinstance(opponent_choices, deque):
+
+        def next_choice() -> OpponentChoice | None:
+            return opponent_choices.popleft() if opponent_choices else None
+
+    else:
+        remaining_choices = iter(opponent_choices)
+
+        def next_choice() -> OpponentChoice | None:
+            return next(remaining_choices, None)
+
+    while (choice := next_choice()) is not None:
         opponent_handler = _opponent_handler(
             choice=choice,
             tensorizer=tensorizer,
@@ -1561,7 +1576,7 @@ async def collect_trajectories(
     if discarded_battles > 0:
         print(
             f"Discarded {discarded_battles} failed battles "
-            f"while collecting {len(opponent_choices)} trajectories"
+            f"while collecting {len(trajectories)} trajectories"
         )
 
     return trajectories
@@ -1704,7 +1719,7 @@ async def _rollout_lane(
     tensorizer: BattleTensorizer,
     pending: PendingInference,
     inference_stats: WorkerInferenceStats,
-    opponent_choices: list[OpponentChoice],
+    opponent_choices: deque[OpponentChoice],
     active_slot_count: int,
 ) -> list[Trajectory]:
     slot_index = worker_index * battle_lanes + lane_index
@@ -1771,7 +1786,6 @@ async def _rollout_worker_async(
             run_seed=team_seed, phase_id=phase_id, worker_index=worker_index
         )
     )
-    lane_counts = split_battles(len(opponent_choices), battle_lanes)
 
     pending: PendingInference = {}
     inference_stats = WorkerInferenceStats()
@@ -1780,12 +1794,8 @@ async def _rollout_worker_async(
         response_pump(worker_index=worker_index, pending=pending)
     )
 
-    lane_choices: list[list[OpponentChoice]] = []
-    offset = 0
-
-    for count in lane_counts:
-        lane_choices.append(opponent_choices[offset : offset + count])
-        offset += count
+    remaining_choices = deque(opponent_choices)
+    lane_count = min(battle_lanes, len(remaining_choices))
 
     try:
         async with worker_simulator(battle_lanes) as simulator:
@@ -1804,12 +1814,11 @@ async def _rollout_worker_async(
                         tensorizer=tensorizer,
                         pending=pending,
                         inference_stats=inference_stats,
-                        opponent_choices=choices,
+                        opponent_choices=remaining_choices,
                         active_slot_count=active_slot_count,
                     )
                 )
-                for lane_index, choices in enumerate(lane_choices)
-                if choices
+                for lane_index in range(lane_count)
             ]
 
             try:
