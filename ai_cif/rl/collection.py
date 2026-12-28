@@ -59,7 +59,7 @@ async def collect_shard_async(
     tensorizer = BattleTensorizer(
         max_history=MAX_HISTORY,
         vocab_gen=VOCAB_GEN,
-        schema_version=DATASET_SCHEMA,
+        schema_version=int(job.get("schema_version", DATASET_SCHEMA)),
     )
 
     random_share = float(job["random_share"])

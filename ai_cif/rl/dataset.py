@@ -11,6 +11,7 @@ import torch
 from ai_cif.rl.collection import collect_shard, init_collection_worker
 from ai_cif.rl.config import (
     DATA_DIR,
+    DATASET_SCHEMA,
     FORMAT,
     SEED,
     SEMI_RANDOM_SHARES,
@@ -185,6 +186,7 @@ def generate_battles() -> None:
                         "split": split,
                         "battle_count": count,
                         "random_share": random_share,
+                        "schema_version": DATASET_SCHEMA,
                         "seed": (
                             engine_seed(
                                 "shard", SEED, split, share_index, start
