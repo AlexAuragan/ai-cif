@@ -11,6 +11,7 @@ import torch
 from showdown_sdk.local_simulator import LocalSimulator
 
 from ai_cif.rl.config import (
+    DATASET_SCHEMA,
     FORMAT,
     MAX_HISTORY,
     THREADS_PER_WORKER,
@@ -55,7 +56,11 @@ def init_collection_worker() -> None:
 async def collect_shard_async(
     job: dict[str, Any], simulator: LocalSimulator | None
 ) -> tuple[str, int, int]:
-    tensorizer = BattleTensorizer(max_history=MAX_HISTORY, vocab_gen=VOCAB_GEN)
+    tensorizer = BattleTensorizer(
+        max_history=MAX_HISTORY,
+        vocab_gen=VOCAB_GEN,
+        schema_version=DATASET_SCHEMA,
+    )
 
     random_share = float(job["random_share"])
 

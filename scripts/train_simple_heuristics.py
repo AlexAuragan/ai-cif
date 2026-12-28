@@ -197,7 +197,11 @@ async def collect_trajectories(
 
         breakdown = breakdown_for(result, outcome, config=reward_config)
 
-        trajectory = handler.finish_battle(outcome, breakdown)
+        trajectory = handler.finish_battle(
+            outcome,
+            breakdown,
+            hp_shaping_weight=reward_config.hp_shaping_weight,
+        )
 
         if not trajectory.decisions:
             raise RuntimeError("Collected empty trajectory")

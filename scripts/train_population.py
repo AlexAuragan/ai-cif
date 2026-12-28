@@ -12,7 +12,6 @@ import random
 import shutil
 import tempfile
 import threading
-from collections import deque
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ProcessPoolExecutor
 from copy import copy
@@ -300,6 +299,7 @@ _MEMBER_REWARD_ALIASES = {
     "own_hp": "own_hp_weight",
     "enemy_hp": "enemy_hp_weight",
     "speed": "speed_weight",
+    "hp_shaping": "hp_shaping_weight",
 }
 
 
@@ -506,12 +506,16 @@ def _validate_model_checkpoint_schema(
     architecture = checkpoint.get("architecture")
     metadata = checkpoint.get("tensorizer")
     expected_metadata = tensorizer_metadata(tensorizer)
-    if architecture != "transformer_v2" or metadata != expected_metadata:
+    expected_architecture = (
+        f"transformer_v{MODEL_CONFIG.transformer_version}"
+    )
+    if architecture != expected_architecture or metadata != expected_metadata:
         raise RuntimeError(
             f"Checkpoint {path} has architecture/tensorizer "
             f"{architecture!r}/{metadata!r}, expected "
-            f"'transformer_v2'/{expected_metadata!r}. Checkpoints with other "
-            "model or tensor schemas cannot be compared in this population."
+            f"{expected_architecture!r}/{expected_metadata!r}. Checkpoints "
+            "with other model or tensor schemas cannot be compared in this "
+            "population."
         )
 
 
@@ -565,8 +569,14 @@ def load_historical_opponents(
     models: dict[str, BattleModel | TransformerBattleModel] = {}
     for member_index, iteration in historical_pool:
         weights = weights_by_ref[(member_index, iteration)]
-        # The shared V2 loader owns architecture construction and validation.
-        model = create_model(device, model_config, "transfomer", weights)
+        # The shared V2/V3 loader owns architecture construction and validation.
+        model = create_model(
+            device,
+            model_config,
+            "transfomer",
+            weights,
+            tensorizer=tensorizer,
+        )
         model.eval()
         model.requires_grad_(False)
 
@@ -1504,27 +1514,13 @@ async def collect_trajectories(
     fmt: str,
     team_generator_1: BaseTeamGenerator | None,
     team_generator_2: BaseTeamGenerator | None,
-    opponent_choices: list[OpponentChoice] | deque[OpponentChoice],
+    opponent_choices: list[OpponentChoice],
     reward_config: RewardConfig,
 ) -> list[Trajectory]:
     trajectories: list[Trajectory] = []
     discarded_battles = 0
 
-    # Rollout lanes share a queue of remaining battles so a lane that finishes
-    # a short battle immediately picks up the next one instead of idling while
-    # lanes with long battles drain their preassigned share.
-    if isinstance(opponent_choices, deque):
-
-        def next_choice() -> OpponentChoice | None:
-            return opponent_choices.popleft() if opponent_choices else None
-
-    else:
-        remaining_choices = iter(opponent_choices)
-
-        def next_choice() -> OpponentChoice | None:
-            return next(remaining_choices, None)
-
-    while (choice := next_choice()) is not None:
+    for choice in opponent_choices:
         opponent_handler = _opponent_handler(
             choice=choice,
             tensorizer=tensorizer,
@@ -1566,7 +1562,11 @@ async def collect_trajectories(
         outcome = pair.outcome(result, 0)
         breakdown = breakdown_for(result, outcome, config=reward_config)
 
-        trajectory = handler.finish_battle(outcome, breakdown)
+        trajectory = handler.finish_battle(
+            outcome,
+            breakdown,
+            hp_shaping_weight=reward_config.hp_shaping_weight,
+        )
 
         if not trajectory.decisions:
             raise RuntimeError("Collected empty trajectory")
@@ -1576,7 +1576,7 @@ async def collect_trajectories(
     if discarded_battles > 0:
         print(
             f"Discarded {discarded_battles} failed battles "
-            f"while collecting {len(trajectories)} trajectories"
+            f"while collecting {len(opponent_choices)} trajectories"
         )
 
     return trajectories
@@ -1719,7 +1719,7 @@ async def _rollout_lane(
     tensorizer: BattleTensorizer,
     pending: PendingInference,
     inference_stats: WorkerInferenceStats,
-    opponent_choices: deque[OpponentChoice],
+    opponent_choices: list[OpponentChoice],
     active_slot_count: int,
 ) -> list[Trajectory]:
     slot_index = worker_index * battle_lanes + lane_index
@@ -1786,6 +1786,7 @@ async def _rollout_worker_async(
             run_seed=team_seed, phase_id=phase_id, worker_index=worker_index
         )
     )
+    lane_counts = split_battles(len(opponent_choices), battle_lanes)
 
     pending: PendingInference = {}
     inference_stats = WorkerInferenceStats()
@@ -1794,8 +1795,12 @@ async def _rollout_worker_async(
         response_pump(worker_index=worker_index, pending=pending)
     )
 
-    remaining_choices = deque(opponent_choices)
-    lane_count = min(battle_lanes, len(remaining_choices))
+    lane_choices: list[list[OpponentChoice]] = []
+    offset = 0
+
+    for count in lane_counts:
+        lane_choices.append(opponent_choices[offset : offset + count])
+        offset += count
 
     try:
         async with worker_simulator(battle_lanes) as simulator:
@@ -1814,11 +1819,12 @@ async def _rollout_worker_async(
                         tensorizer=tensorizer,
                         pending=pending,
                         inference_stats=inference_stats,
-                        opponent_choices=remaining_choices,
+                        opponent_choices=choices,
                         active_slot_count=active_slot_count,
                     )
                 )
-                for lane_index in range(lane_count)
+                for lane_index, choices in enumerate(lane_choices)
+                if choices
             ]
 
             try:
@@ -2382,8 +2388,9 @@ def save_member_checkpoint(
     tensorizer: BattleTensorizer,
 ) -> None:
     schema = f"transformer-v{model.config.transformer_version}+tensorizer-v{tensorizer.schema_version}"
+    expected_architecture = f"transformer_v{MODEL_CONFIG.transformer_version}"
     if (
-        model.architecture != "transformer_v2"
+        model.architecture != expected_architecture
         or schema != POPULATION_CHECKPOINT_SCHEMA
     ):
         raise ValueError(
@@ -2502,7 +2509,12 @@ def load_active_member(
 
         progress = read_member_progress_from_checkpoint(latest)
 
-        model = create_model(device, model_config, "transfomer")
+        model = create_model(
+            device,
+            model_config,
+            "transfomer",
+            tensorizer=tensorizer,
+        )
         validate_resume_identity(model, model_state, checkpoint, latest)
         model.load_state_dict(model_state)
         model.eval()
@@ -2540,7 +2552,13 @@ def load_active_member(
         )
         return model, optimizer, progress
 
-    model = create_model(device, model_config, "transfomer", initial_weights)
+    model = create_model(
+        device,
+        model_config,
+        "transfomer",
+        initial_weights,
+        tensorizer=tensorizer,
+    )
     model.eval()
     optimizer = torch.optim.Adam(
         model.parameters(), lr=ppo_config.learning_rate
@@ -2587,7 +2605,11 @@ def load_frozen_opponents(
     shared_initial_model: BattleModel | TransformerBattleModel | None = None
     if opponent_iteration == INITIAL_STEP:
         shared_initial_model = create_model(
-            device, model_config, "transfomer", initial_weights
+            device,
+            model_config,
+            "transfomer",
+            initial_weights,
+            tensorizer=tensorizer,
         )
         shared_initial_model.eval()
         shared_initial_model.requires_grad_(False)
@@ -2619,7 +2641,13 @@ def load_frozen_opponents(
             _validate_population_checkpoint_schema(
                 weights, checkpoint, tensorizer
             )
-            model = create_model(device, model_config, "transfomer", weights)
+            model = create_model(
+                device,
+                model_config,
+                "transfomer",
+                weights,
+                tensorizer=tensorizer,
+            )
             model.eval()
             model.requires_grad_(False)
 
@@ -3282,6 +3310,9 @@ def _training_log_data(
         "reward/speed": (
             sum(item.speed for item in reward_breakdowns) / battle_count
         ),
+        "reward/hp_shaping": (
+            sum(item.hp_shaping for item in reward_breakdowns) / battle_count
+        ),
         f"{prefix}/step_seconds": step_seconds,
         f"{prefix}/overhead_seconds": overhead_seconds,
     }
@@ -3424,7 +3455,12 @@ async def train_member_block(
         for _ in range(running_config.workers)
     ]
     shared_buffer = SharedBattleBuffer.create(
-        slot_count=slot_count, max_history=tensorizer.max_history
+        slot_count=slot_count,
+        max_history=tensorizer.max_history,
+        pokemon_numeric_dim=tensorizer.pokemon_numeric_dim,
+        move_numeric_dim=tensorizer.move_numeric_dim,
+        field_numeric_dim=tensorizer.field_numeric_dim,
+        history_numeric_dim=tensorizer.history_numeric_dim,
     )
     inference_broker = PopulationGpuInferenceBroker(
         models={
@@ -3697,7 +3733,12 @@ async def train_member_recovery_updates(
         for _ in range(running_config.workers)
     ]
     shared_buffer = SharedBattleBuffer.create(
-        slot_count=slot_count, max_history=tensorizer.max_history
+        slot_count=slot_count,
+        max_history=tensorizer.max_history,
+        pokemon_numeric_dim=tensorizer.pokemon_numeric_dim,
+        move_numeric_dim=tensorizer.move_numeric_dim,
+        field_numeric_dim=tensorizer.field_numeric_dim,
+        history_numeric_dim=tensorizer.history_numeric_dim,
     )
     inference_broker = PopulationGpuInferenceBroker(
         models={
@@ -3984,7 +4025,12 @@ async def evaluate_member_at_step(
         for _ in range(running_config.workers)
     ]
     shared_buffer = SharedBattleBuffer.create(
-        slot_count=slot_count, max_history=tensorizer.max_history
+        slot_count=slot_count,
+        max_history=tensorizer.max_history,
+        pokemon_numeric_dim=tensorizer.pokemon_numeric_dim,
+        move_numeric_dim=tensorizer.move_numeric_dim,
+        field_numeric_dim=tensorizer.field_numeric_dim,
+        history_numeric_dim=tensorizer.history_numeric_dim,
     )
     inference_broker = PopulationGpuInferenceBroker(
         models={TRAINING_MODEL_KEY: model, **historical_models},

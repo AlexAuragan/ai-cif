@@ -29,6 +29,7 @@ from ai_cif.training.combat_handler import (
     AsyncSemiRandomCombatHandler,
     AsyncTrainingCombatHandler,
 )
+from ai_cif.training.rewards import hp_potential_from_features
 from ai_cif.training.trajectory import Decision
 from ai_cif.vectorization.tensorizer import BattleTensorizer
 from scripts.utils.battle_backend import battle_backend
@@ -86,6 +87,7 @@ class SeededAsyncTrainingCombatHandler(AsyncTrainingCombatHandler):
                 log_prob=float(log_prob.item()),
                 value=value,
                 oracle_observation=oracle_tensors,
+                hp_potential=hp_potential_from_features(features),
             )
         )
 

@@ -764,7 +764,12 @@ def _create_random_checkpoint(path: Path) -> None:
         from scripts.utils.model import create_model, save_checkpoint
     except ImportError as exc:  # pragma: no cover - environment failure
         raise SystemExit(f"Cannot create a random benchmark checkpoint: {exc}")
-    model = create_model(torch.device("cpu"), MODEL_CONFIG, "transfomer")
+    model = create_model(
+        torch.device("cpu"),
+        MODEL_CONFIG,
+        "transfomer",
+        tensorizer=TENSORIZER,
+    )
     optimizer = torch.optim.Adam(model.parameters(), lr=5e-5)
     save_checkpoint(
         path=path,

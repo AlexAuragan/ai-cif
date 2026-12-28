@@ -1,3 +1,4 @@
+from dataclasses import replace
 from random import random
 from typing import override
 
@@ -18,9 +19,80 @@ from ai_cif.inference.combat_handler import (
     NeuralCombatHandler,
 )
 from ai_cif.model.model import BattleModel
-from ai_cif.training.rewards import RewardBreakdown
+from ai_cif.training.rewards import (
+    RewardBreakdown,
+    hp_potential_from_features,
+    terminal_hp_potential,
+)
 from ai_cif.training.trajectory import Decision, Trajectory
 from ai_cif.vectorization.tensorizer import BattleTensorizer
+
+
+def _apply_hp_shaping(
+    trajectory: Trajectory,
+    reward_breakdown: RewardBreakdown,
+    hp_shaping_weight: float,
+) -> RewardBreakdown:
+    """Distribute the HP potential difference across decision rewards."""
+
+    if hp_shaping_weight < 0.0:
+        raise ValueError("hp_shaping_weight must be >= 0")
+
+    phi_terminal = terminal_hp_potential(
+        reward_breakdown.own_hp_fraction,
+        reward_breakdown.enemy_hp_fraction,
+    )
+
+    shaped_decisions: list[Decision] = []
+    shaping_total = 0.0
+
+    for index, decision in enumerate(trajectory.decisions):
+        next_phi = (
+            trajectory.decisions[index + 1].hp_potential
+            if index + 1 < len(trajectory.decisions)
+            else phi_terminal
+        )
+        shaping_reward = hp_shaping_weight * (
+            next_phi - decision.hp_potential
+        )
+        shaping_total += shaping_reward
+        shaped_decisions.append(
+            replace(decision, reward=decision.reward + shaping_reward)
+        )
+
+    trajectory.decisions = shaped_decisions
+    return replace(
+        reward_breakdown,
+        total=reward_breakdown.total + shaping_total,
+        hp_shaping=shaping_total,
+    )
+
+
+def _finish_trajectory(
+    trajectory: Trajectory,
+    outcome: float,
+    reward_breakdown: RewardBreakdown,
+    hp_shaping_weight: float,
+) -> Trajectory:
+    if outcome not in {-1.0, 0.0, 1.0}:
+        raise ValueError(f"Outcome must be -1, 0, or +1, got {outcome}")
+
+    shaped_breakdown = _apply_hp_shaping(
+        trajectory, reward_breakdown, hp_shaping_weight
+    )
+    # The terminal reward tensor carries only the unshaped terminal reward;
+    # shaping is distributed across Decision.reward so GAE does not count the
+    # telescoped total twice.
+    reward = reward_breakdown.total
+
+    if not -1.0 - 1e-6 <= reward <= 1.0 + 1e-6:
+        raise ValueError(f"Reward must be in [-1, 1], got {reward}")
+
+    trajectory.outcome = outcome
+    trajectory.reward = reward
+    trajectory.reward_breakdown = shaped_breakdown
+
+    return trajectory
 
 
 class TrainingCombatHandler(NeuralCombatHandler):
@@ -42,21 +114,19 @@ class TrainingCombatHandler(NeuralCombatHandler):
         self.trajectory = Trajectory()
 
     def finish_battle(
-        self, outcome: float, reward_breakdown: RewardBreakdown
+        self,
+        outcome: float,
+        reward_breakdown: RewardBreakdown,
+        *,
+        hp_shaping_weight: float = 0.0,
     ) -> Trajectory:
         """Attach the terminal outcome and return the completed trajectory."""
-        reward = reward_breakdown.total
-        if outcome not in {-1.0, 0.0, 1.0}:
-            raise ValueError(f"Outcome must be -1, 0, or +1, got {outcome}")
-
-        if not -1.0 <= reward <= 1.0:
-            raise ValueError(f"Reward must be in [-1, 1], got {reward}")
-
-        self.trajectory.outcome = outcome
-        self.trajectory.reward = reward
-        self.trajectory.reward_breakdown = reward_breakdown
-
-        return self.trajectory
+        return _finish_trajectory(
+            self.trajectory,
+            outcome,
+            reward_breakdown,
+            hp_shaping_weight,
+        )
 
     @override
     def select_top_actions(self, battle_state: BattleState) -> list[Action]:
@@ -118,6 +188,7 @@ class TrainingCombatHandler(NeuralCombatHandler):
                 log_prob=float(log_prob.item()),
                 value=float(value[0].item()),
                 oracle_observation=oracle_tensors,
+                hp_potential=hp_potential_from_features(features),
             )
         )
 
@@ -179,20 +250,18 @@ class AsyncTrainingCombatHandler(AsyncNeuralCombatHandler):
         self.trajectory = Trajectory()
 
     def finish_battle(
-        self, outcome: float, reward_breakdown: RewardBreakdown
+        self,
+        outcome: float,
+        reward_breakdown: RewardBreakdown,
+        *,
+        hp_shaping_weight: float = 0.0,
     ) -> Trajectory:
-        reward = reward_breakdown.total
-
-        if outcome not in {-1.0, 0.0, 1.0}:
-            raise ValueError(f"Outcome must be -1, 0, or +1, got {outcome}")
-
-        if not -1.0 <= reward <= 1.0:
-            raise ValueError(f"Reward must be in [-1, 1], got {reward}")
-
-        self.trajectory.outcome = outcome
-        self.trajectory.reward = reward
-        self.trajectory.reward_breakdown = reward_breakdown
-        return self.trajectory
+        return _finish_trajectory(
+            self.trajectory,
+            outcome,
+            reward_breakdown,
+            hp_shaping_weight,
+        )
 
     @override
     async def async_select_top_actions(
@@ -236,6 +305,7 @@ class AsyncTrainingCombatHandler(AsyncNeuralCombatHandler):
                 log_prob=float(log_prob.item()),
                 value=value,
                 oracle_observation=oracle_tensors,
+                hp_potential=hp_potential_from_features(features),
             )
         )
 

@@ -15,10 +15,12 @@ from ai_cif.model.encoders import (
 from ai_cif.vectorization.tensorizer import (
     HISTORY_KIND_VOCAB_SIZE,
     HISTORY_REF_VOCAB_SIZE,
+    MOVE_CATEGORY_COUNT,
     MOVE_NUMERIC_DIM,
     POKEMON_SLOTS,
     STATUS_VOCAB_SIZE,
     TEAM_SIZE,
+    TYPE_COUNT,
     WEATHER_VOCAB_SIZE,
     BattleBatch,
     BattleTensorizer,
@@ -31,12 +33,14 @@ type BattleModelType = Literal[
     "transformer",
     "transformer_v1",
     "transformer_v2",
+    "transformer_v3",
 ]
 """Factory names.
 
 ``normal`` is the backwards-compatible spelling of the current ``mlp`` model.
 ``normal_legacy`` reconstructs the original Tanh-valued MLP. ``transformer``
-and ``transformer_v2`` select the current architecture; ``transformer_v1``
+and ``transformer_v2`` select the V2 architecture; ``transformer_v3`` adds the
+schema-4 prospective features and shared move-scoring head; ``transformer_v1``
 reconstructs the original slot-invariant, Tanh-valued Transformer.
 """
 
@@ -224,14 +228,14 @@ class TransformerBattleModel(nn.Module):
         super().__init__()
 
         version = config.transformer_version
-        if version not in (1, 2):
+        if version not in (1, 2, 3):
             raise ValueError(
-                "ModelConfig.transformer_version must be 1 or 2, "
+                "ModelConfig.transformer_version must be 1, 2 or 3, "
                 f"got {version!r}"
             )
 
         # V1 is solely for reconstructing old models, whose value heads were
-        # bounded. V2 follows the config flag and defaults to linear outputs.
+        # bounded. V2/V3 follow the config flag and default to linear outputs.
         bounded_value_output = (
             True if version == 1 else config.bounded_value_output
         )
@@ -240,13 +244,17 @@ class TransformerBattleModel(nn.Module):
             transformer_version=version,
             bounded_value_output=bounded_value_output,
         )
-        self.architecture: Literal["transformer_v1", "transformer_v2"] = (
-            "transformer_v1" if version == 1 else "transformer_v2"
-        )
+        self.architecture: Literal[
+            "transformer_v1", "transformer_v2", "transformer_v3"
+        ] = {
+            1: "transformer_v1",
+            2: "transformer_v2",
+            3: "transformer_v3",
+        }[version]
 
-        if version == 2 and self.config.action_count != 4 + TEAM_SIZE:
+        if version >= 2 and self.config.action_count != 4 + TEAM_SIZE:
             raise ValueError(
-                "Transformer V2 requires four move actions followed by six "
+                "Transformer V2/V3 requires four move actions followed by six "
                 f"switch actions; got action_count={self.config.action_count}"
             )
 
@@ -292,12 +300,30 @@ class TransformerBattleModel(nn.Module):
 
         if version == 1:
             self.policy_head = nn.Linear(d_model, self.config.action_count)
-        else:
+        elif version == 2:
             # Own-party tokens are at 1..6. Their action scores therefore stay
             # attached to their party slots instead of only passing through a
             # permutation-invariant state summary.
             self.move_policy_head = nn.Linear(d_model, 4)
             self.switch_policy_head = nn.Linear(d_model, 1)
+        else:
+            # V3 scores each move through a shared head conditioned on the
+            # state and active Pokémon token, so a move transfers across slots.
+            self.switch_policy_head = nn.Linear(d_model, 1)
+            move_input_dim = (
+                self.config.move_embedding_dim
+                + TYPE_COUNT
+                + MOVE_CATEGORY_COUNT
+                + move_numeric_feature_count
+            )
+            self.move_context_projection = nn.Linear(
+                move_input_dim, d_model
+            )
+            self.move_scoring_head = nn.Sequential(
+                nn.Linear(3 * d_model, d_model),
+                nn.GELU(),
+                nn.Linear(d_model, 1),
+            )
 
         self.value_head = _make_value_head(d_model, bounded_value_output)
 
@@ -339,7 +365,9 @@ class TransformerBattleModel(nn.Module):
             # avoids normalizing opponent tokens that none of the heads consume.
             policy_tokens = self.output_norm(encoded[:, : TEAM_SIZE + 1])
             hidden = policy_tokens[:, 0]
-            move_logits = self.move_policy_head(hidden)
+            move_logits = self._move_logits(
+                batch, hidden, policy_tokens[:, 1:]
+            )
             switch_logits = self.switch_policy_head(
                 policy_tokens[:, 1:]
             ).squeeze(-1)
@@ -353,6 +381,56 @@ class TransformerBattleModel(nn.Module):
             else self._privileged_value(oracle_batch)
         )
         return logits, public_values, selected_values
+
+    def _move_logits(
+        self,
+        batch: BattleBatch,
+        hidden: Tensor,
+        own_tokens: Tensor,
+    ) -> Tensor:
+        if self.config.transformer_version == 2:
+            return self.move_policy_head(hidden)
+
+        batch_size = hidden.shape[0]
+        device = hidden.device
+        batch_indices = torch.arange(batch_size, device=device)
+
+        own_numeric = batch.pokemon_numeric[:, :TEAM_SIZE]
+        active_flags = own_numeric[:, :, 1]
+        active_slot = active_flags.argmax(dim=1)
+        has_active = active_flags.max(dim=1).values > 0.0
+
+        field_slot = torch.round(batch.field_numeric[:, 4] * 5).long()
+        field_slot = field_slot.clamp(0, TEAM_SIZE - 1)
+        field_known = batch.field_numeric[:, 5] > 0.0
+        active_slot = torch.where(
+            has_active,
+            active_slot,
+            torch.where(field_known, field_slot, torch.zeros_like(field_slot)),
+        )
+
+        move_ids = batch.move_ids[batch_indices, active_slot]
+        move_types = batch.move_types[batch_indices, active_slot]
+        move_categories = batch.move_categories[batch_indices, active_slot]
+        move_numeric = batch.move_numeric[batch_indices, active_slot]
+
+        move_embeddings = self.pokemon_encoder.move_embedding(move_ids)
+        move_features = torch.cat(
+            (move_embeddings, move_types, move_categories, move_numeric),
+            dim=-1,
+        )
+        move_encoded = self.move_context_projection(move_features)
+
+        active_token = own_tokens[batch_indices, active_slot]
+        context = torch.cat(
+            (
+                hidden.unsqueeze(1).expand(-1, 4, -1),
+                active_token.unsqueeze(1).expand(-1, 4, -1),
+                move_encoded,
+            ),
+            dim=-1,
+        )
+        return self.move_scoring_head(context).squeeze(-1)
 
     def _encode_tokens(self, batch: BattleBatch, *, privileged: bool) -> Tensor:
         if privileged:
@@ -453,10 +531,17 @@ def create_battle_model(
     See ``BattleModelType`` for current and legacy factory aliases.
     """
     legacy = model_type in ("normal_legacy", "transformer_v1")
+    schema_version = (
+        2
+        if legacy
+        else 4
+        if model_type == "transformer_v3"
+        else 3
+    )
     tensorizer = BattleTensorizer(
         max_history=max_history,
         vocab_gen=vocab_gen,
-        schema_version=2 if legacy else 3,
+        schema_version=schema_version,
     )
 
     config = ModelConfig(
@@ -483,8 +568,17 @@ def create_battle_model(
             tactical_numeric_feature_count=tensorizer.history_numeric_dim,
             move_numeric_feature_count=tensorizer.move_numeric_dim,
         )
-    elif model_type in ("transformer", "transformer_v1", "transformer_v2"):
-        version = 1 if model_type == "transformer_v1" else 2
+    elif model_type in (
+        "transformer",
+        "transformer_v1",
+        "transformer_v2",
+        "transformer_v3",
+    ):
+        version = {
+            "transformer_v1": 1,
+            "transformer_v2": 2,
+            "transformer_v3": 3,
+        }.get(model_type, 2)
         config = replace(
             config,
             transformer_version=version,

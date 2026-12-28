@@ -246,13 +246,6 @@ def load_neural_models(
         model, tensorizer, _ = load_model_checkpoint(
             checkpoint_path, device, tensorizer=tensorizer
         )
-        current_schema = BattleTensorizer().schema_version
-        if tensorizer.schema_version != current_schema:
-            raise ValueError(
-                "GPU evaluation currently supports only the shared buffer's "
-                f"schema {current_schema}; {checkpoint_path} uses legacy "
-                f"schema {tensorizer.schema_version}. Use CPU evaluation."
-            )
         models[participant.index] = model
 
         parameter_count = sum(
@@ -1192,7 +1185,12 @@ async def evaluate_all(args: argparse.Namespace) -> None:
         for _ in range(args.workers)
     ]
     shared_buffer = SharedBattleBuffer.create(
-        slot_count=slot_count, max_history=tensorizer.max_history
+        slot_count=slot_count,
+        max_history=tensorizer.max_history,
+        pokemon_numeric_dim=tensorizer.pokemon_numeric_dim,
+        move_numeric_dim=tensorizer.move_numeric_dim,
+        field_numeric_dim=tensorizer.field_numeric_dim,
+        history_numeric_dim=tensorizer.history_numeric_dim,
     )
 
     broker: MultiModelGpuInferenceBroker | None = None

@@ -133,7 +133,16 @@ class SharedBattleBuffer:
     action_mask: torch.Tensor
 
     @classmethod
-    def create(cls, *, slot_count: int, max_history: int) -> SharedBattleBuffer:
+    def create(
+        cls,
+        *,
+        slot_count: int,
+        max_history: int,
+        pokemon_numeric_dim: int = POKEMON_NUMERIC_DIM,
+        move_numeric_dim: int = MOVE_NUMERIC_DIM,
+        field_numeric_dim: int = FIELD_NUMERIC_DIM,
+        history_numeric_dim: int = HISTORY_NUMERIC_DIM,
+    ) -> SharedBattleBuffer:
         if slot_count <= 0:
             raise ValueError("slot_count must be > 0")
 
@@ -172,19 +181,25 @@ class SharedBattleBuffer:
                 dtype=torch.float32,
             ),
             move_numeric=shared_zeros(
-                (slots, POKEMON_SLOTS, MOVES_PER_POKEMON, MOVE_NUMERIC_DIM),
+                (
+                    slots,
+                    POKEMON_SLOTS,
+                    MOVES_PER_POKEMON,
+                    move_numeric_dim,
+                ),
                 dtype=torch.float32,
             ),
             item_ids=shared_zeros((slots, POKEMON_SLOTS), dtype=torch.long),
             ability_ids=shared_zeros((slots, POKEMON_SLOTS), dtype=torch.long),
             status_ids=shared_zeros((slots, POKEMON_SLOTS), dtype=torch.long),
             pokemon_numeric=shared_zeros(
-                (slots, POKEMON_SLOTS, POKEMON_NUMERIC_DIM), dtype=torch.float32
+                (slots, POKEMON_SLOTS, pokemon_numeric_dim),
+                dtype=torch.float32,
             ),
             pokemon_mask=shared_zeros((slots, POKEMON_SLOTS), dtype=torch.bool),
             weather_id=shared_zeros((slots,), dtype=torch.long),
             field_numeric=shared_zeros(
-                (slots, FIELD_NUMERIC_DIM), dtype=torch.float32
+                (slots, field_numeric_dim), dtype=torch.float32
             ),
             history_kind=shared_zeros((slots, history), dtype=torch.long),
             history_move=shared_zeros((slots, history), dtype=torch.long),
@@ -194,7 +209,8 @@ class SharedBattleBuffer:
             history_target=shared_zeros((slots, history), dtype=torch.long),
             history_reason=shared_zeros((slots, history), dtype=torch.long),
             history_numeric=shared_zeros(
-                (slots, history, HISTORY_NUMERIC_DIM), dtype=torch.float32
+                (slots, history, history_numeric_dim),
+                dtype=torch.float32,
             ),
             history_mask=shared_zeros((slots, history), dtype=torch.bool),
             history_length=shared_zeros((slots,), dtype=torch.long),

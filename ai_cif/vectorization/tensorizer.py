@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
@@ -6,6 +6,7 @@ from typing import Final
 # classes first is its working import order; do not move this below features.
 import showdown_sdk.classes as _showdown_sdk_classes  # noqa: F401
 import torch
+from showdown_sdk.classes.combat_handler.utils import type_multiplier
 from showdown_sdk.features import (
     BattleFeatures,
     Knowledge,
@@ -13,6 +14,7 @@ from showdown_sdk.features import (
     PokemonRefFeatures,
     SideConditionFeatures,
 )
+from showdown_sdk.models import dex
 from showdown_sdk.vectorizer.vocabulary import (
     ability_id,
     id_limits,
@@ -43,9 +45,10 @@ DEFAULT_MAX_HISTORY: Final = 32
 DEFAULT_VOCAB_GEN: Final = 4
 
 TENSOR_SCHEMA_VERSION: Final = 3
+TENSOR_SCHEMA_VERSION_PROSPECTIVE: Final = 4
 DEFAULT_TENSOR_SCHEMA_VERSION: Final = TENSOR_SCHEMA_VERSION
 LEGACY_TENSOR_SCHEMA_VERSION: Final = 2
-SUPPORTED_TENSOR_SCHEMA_VERSIONS: Final = frozenset({2, 3})
+SUPPORTED_TENSOR_SCHEMA_VERSIONS: Final = frozenset({2, 3, 4})
 
 # Schema 2 encoded SDK form 0 as token 1, colliding with UNKNOWN. Schema 3
 # allocates token 2 to every base/cosmetic form and token raw_form + 2 to every
@@ -188,6 +191,10 @@ CANT_REASON_VOCAB_SIZE: Final = HISTORY_REASON_VOCAB_SIZE
 # 30 partially trapped
 POKEMON_NUMERIC_DIM: Final = 31
 LEGACY_POKEMON_NUMERIC_DIM: Final = 25
+# Schema 4 adds per-slot prospective switch features after the schema-3 fields.
+PROSPECTIVE_SWITCH_INCOMING_DAMAGE_INDEX: Final = POKEMON_NUMERIC_DIM
+PROSPECTIVE_SWITCH_HAZARD_DAMAGE_INDEX: Final = POKEMON_NUMERIC_DIM + 1
+PROSPECTIVE_POKEMON_NUMERIC_DIM: Final = POKEMON_NUMERIC_DIM + 2
 VOLATILE_NAMES: Final = (
     "confusion",
     "taunt",
@@ -283,6 +290,13 @@ MOVE_CATEGORY_COUNT: Final = len(MOVE_CATEGORY_NAMES)
 # 9 disabled known
 MOVE_NUMERIC_DIM: Final = 10
 LEGACY_MOVE_NUMERIC_DIM: Final = 4
+# Schema 4 adds prospective per-move features against the active opponent.
+PROSPECTIVE_MOVE_TYPE_EFFECTIVENESS_INDEX: Final = MOVE_NUMERIC_DIM
+PROSPECTIVE_MOVE_STAB_INDEX: Final = MOVE_NUMERIC_DIM + 1
+PROSPECTIVE_MOVE_DAMAGE_FRACTION_INDEX: Final = MOVE_NUMERIC_DIM + 2
+PROSPECTIVE_MOVE_KO_PROBABILITY_INDEX: Final = MOVE_NUMERIC_DIM + 3
+PROSPECTIVE_MOVE_SPEED_ADVANTAGE_INDEX: Final = MOVE_NUMERIC_DIM + 4
+PROSPECTIVE_MOVE_NUMERIC_DIM: Final = MOVE_NUMERIC_DIM + 5
 MOVE_CURRENT_PP_INDEX: Final = 4
 MOVE_CURRENT_PP_KNOWN_INDEX: Final = 5
 MOVE_MAX_PP_INDEX: Final = 6
@@ -314,6 +328,13 @@ def tensor_numeric_dims(
             LEGACY_POKEMON_NUMERIC_DIM,
             LEGACY_MOVE_NUMERIC_DIM,
             LEGACY_FIELD_NUMERIC_DIM,
+            HISTORY_NUMERIC_DIM,
+        )
+    if schema_version == TENSOR_SCHEMA_VERSION_PROSPECTIVE:
+        return (
+            PROSPECTIVE_POKEMON_NUMERIC_DIM,
+            PROSPECTIVE_MOVE_NUMERIC_DIM,
+            FIELD_NUMERIC_DIM,
             HISTORY_NUMERIC_DIM,
         )
     return (
@@ -909,10 +930,389 @@ class BattleTensorizer:
 
                 fill(row, move_slot, mechanics_knowledge.value)
 
-        if self.schema_version == TENSOR_SCHEMA_VERSION:
+        if self.schema_version >= TENSOR_SCHEMA_VERSION:
             self._fill_own_move_state(features, move_numeric)
 
         return move_types, move_categories, move_numeric
+
+    def _fill_prospective_features(
+        self,
+        features: BattleFeatures,
+        move_numeric: Tensor,
+        pokemon_numeric: Tensor | None = None,
+    ) -> None:
+        """Fill schema-4 public prospective mechanics features."""
+
+        gen = features.format.gen
+        if gen is None:
+            return
+
+        own_active_slot = features.own_active_slot
+        own_active = (
+            features.own_team[features.own_active_slot]
+            if features.own_active_slot is not None
+            and 0 <= features.own_active_slot < len(features.own_team)
+            and features.own_team[features.own_active_slot].present
+            else None
+        )
+        enemy_active = (
+            features.enemy_team[features.enemy_active_slot]
+            if features.enemy_active_slot is not None
+            and 0 <= features.enemy_active_slot < len(features.enemy_team)
+            and features.enemy_team[features.enemy_active_slot].revealed
+            else None
+        )
+
+        enemy_types = (
+            self._feature_types(enemy_active, gen)
+            if enemy_active is not None
+            else []
+        )
+
+        hazard_conditions = {
+            condition.name: condition.value
+            for condition in features.field.own_side_conditions
+        }
+
+        for row, mon in enumerate(features.own_team):
+            if not mon.present:
+                continue
+
+            mon_types = self._feature_types(mon, gen)
+            hazard_damage = self._entry_hazard_damage_fraction(
+                mon, mon_types, hazard_conditions, gen
+            )
+            switch_incoming = 0.0
+            if enemy_active is not None and enemy_types:
+                switch_incoming = self._max_incoming_damage_fraction(
+                    attacker=enemy_active,
+                    attacker_types=enemy_types,
+                    defender=mon,
+                    defender_types=mon_types,
+                    gen=gen,
+                )
+            if pokemon_numeric is not None:
+                pokemon_numeric[
+                    row, PROSPECTIVE_SWITCH_INCOMING_DAMAGE_INDEX
+                ] = _clamp_float(switch_incoming, 0.0, 1.0)
+                pokemon_numeric[
+                    row, PROSPECTIVE_SWITCH_HAZARD_DAMAGE_INDEX
+                ] = _clamp_float(hazard_damage, 0.0, 1.0)
+
+        if own_active is None or enemy_active is None:
+            return
+
+        own_types = self._feature_types(own_active, gen)
+        speed_advantage = self._speed_advantage(
+            own_active, enemy_active, gen
+        )
+        trick_room = any(
+            condition.name == "trickroom" and condition.value > 0
+            for condition in features.field.field_conditions
+        )
+        if trick_room:
+            speed_advantage = -speed_advantage
+
+        for move_slot, move in enumerate(
+            own_active.moves[:MOVES_PER_POKEMON]
+        ):
+            mechanics = move.mechanics
+            if not move.present or mechanics is None:
+                continue
+
+            move_type = mechanics.move_type
+            effectiveness = (
+                type_multiplier(move_type, enemy_types, gen)
+                if move_type is not None and enemy_types
+                else 1.0
+            )
+            stab = move_type is not None and move_type in own_types
+            damage_fraction, ko_probability = self._estimate_move_damage(
+                attacker=own_active,
+                attacker_types=own_types,
+                defender=enemy_active,
+                defender_types=enemy_types,
+                mechanics=mechanics,
+                gen=gen,
+            )
+
+            row = move_numeric[own_active_slot, move_slot]
+            row[PROSPECTIVE_MOVE_TYPE_EFFECTIVENESS_INDEX] = _clamp_float(
+                effectiveness / 4.0, 0.0, 1.0
+            )
+            row[PROSPECTIVE_MOVE_STAB_INDEX] = 1.0 if stab else 0.0
+            row[PROSPECTIVE_MOVE_DAMAGE_FRACTION_INDEX] = _clamp_float(
+                damage_fraction, 0.0, 1.0
+            )
+            row[PROSPECTIVE_MOVE_KO_PROBABILITY_INDEX] = _clamp_float(
+                ko_probability, 0.0, 1.0
+            )
+            row[PROSPECTIVE_MOVE_SPEED_ADVANTAGE_INDEX] = _clamp_float(
+                speed_advantage, -1.0, 1.0
+            )
+
+    def _feature_types(
+        self, mon: object, gen: int
+    ) -> list[str]:
+        type_override = getattr(mon, "type_override", None)
+        if type_override:
+            return list(type_override)
+        mechanics = getattr(mon, "mechanics", None)
+        if mechanics is not None and mechanics.types:
+            return list(mechanics.types)
+        species = getattr(mon, "current_species", None) or getattr(
+            mon, "species", None
+        )
+        if not species:
+            return []
+        try:
+            raw = _dex_pokemon(species, gen)
+        except (KeyError, TypeError, ValueError):
+            return []
+        raw_types = raw.get("types")
+        if isinstance(raw_types, list):
+            return [str(value).lower() for value in raw_types]
+        return []
+
+    def _entry_hazard_damage_fraction(
+        self,
+        mon: object,
+        mon_types: Sequence[str],
+        conditions: Mapping[str, int],
+        gen: int,
+    ) -> float:
+        ability = getattr(mon, "current_ability", None) or getattr(
+            mon, "base_ability", None
+        )
+        grounded = "flying" not in mon_types and ability != "levitate"
+        damage = 0.0
+        stealth_rock = int(conditions.get("stealthrock", 0) or 0)
+        if stealth_rock > 0:
+            damage += 0.125 * type_multiplier("rock", mon_types, gen)
+        spikes = int(conditions.get("spikes", 0) or 0)
+        if spikes > 0 and grounded:
+            damage += (0.125, 1.0 / 6.0, 0.25)[min(spikes, 3) - 1]
+        return _clamp_float(damage, 0.0, 1.0)
+
+    def _max_incoming_damage_fraction(
+        self,
+        *,
+        attacker: object,
+        attacker_types: Sequence[str],
+        defender: object,
+        defender_types: Sequence[str],
+        gen: int,
+    ) -> float:
+        best = 0.0
+        known_moves = getattr(attacker, "move_mechanics", ())
+        for knowledge in known_moves[:MOVES_PER_POKEMON]:
+            if not getattr(knowledge, "known", False):
+                continue
+            mechanics = knowledge.value
+            if mechanics is None:
+                continue
+            damage, _ = self._estimate_move_damage(
+                attacker=attacker,
+                attacker_types=attacker_types,
+                defender=defender,
+                defender_types=defender_types,
+                mechanics=mechanics,
+                gen=gen,
+            )
+            best = max(best, damage)
+
+        if best > 0.0:
+            return _clamp_float(best, 0.0, 1.0)
+
+        attack_physical = self._stat_value(
+            attacker, "attack", gen
+        ) >= self._stat_value(attacker, "special_attack", gen)
+        category = "physical" if attack_physical else "special"
+        for move_type in attacker_types:
+            mechanics = MoveMechanicsFeatures(
+                move_type=move_type,
+                category=category,
+                base_power=80,
+                accuracy=None,
+                always_hits=True,
+                priority=0,
+            )
+            damage, _ = self._estimate_move_damage(
+                attacker=attacker,
+                attacker_types=attacker_types,
+                defender=defender,
+                defender_types=defender_types,
+                mechanics=mechanics,
+                gen=gen,
+            )
+            best = max(best, damage)
+        return _clamp_float(best, 0.0, 1.0)
+
+    def _estimate_move_damage(
+        self,
+        *,
+        attacker: object,
+        attacker_types: Sequence[str],
+        defender: object,
+        defender_types: Sequence[str],
+        mechanics: MoveMechanicsFeatures,
+        gen: int,
+    ) -> tuple[float, float]:
+        power = mechanics.base_power
+        category = mechanics.category
+        if power is None or power <= 0 or category == "status":
+            return 0.0, 0.0
+
+        level = getattr(attacker, "level", None) or 100
+        attack_physical = category == "physical"
+        attack_stat = self._stat_value(
+            attacker,
+            "attack" if attack_physical else "special_attack",
+            gen,
+        )
+        defense_stat = self._stat_value(
+            defender,
+            "defense" if attack_physical else "special_defense",
+            gen,
+        )
+
+        base_damage = (
+            (2.0 * level / 5.0 + 2.0)
+            * power
+            * attack_stat
+            / max(defense_stat, 1.0)
+        ) / 50.0 + 2.0
+        move_type = mechanics.move_type
+        effectiveness = (
+            type_multiplier(move_type, defender_types, gen)
+            if move_type is not None and defender_types
+            else 1.0
+        )
+        stab = (
+            1.5
+            if move_type is not None and move_type in attacker_types
+            else 1.0
+        )
+        accuracy = (
+            1.0
+            if mechanics.always_hits or mechanics.accuracy is None
+            else _clamp_float(mechanics.accuracy / 100.0, 0.0, 1.0)
+        )
+        damage = base_damage * effectiveness * stab * accuracy
+
+        defender_max_hp = max(self._stat_value(defender, "hp", gen), 1.0)
+        damage_fraction = damage / defender_max_hp
+
+        hp_ratio = getattr(defender, "hp_ratio", None)
+        current_hp = (
+            max((hp_ratio if hp_ratio is not None else 1.0), 0.0)
+            * defender_max_hp
+        )
+        if damage <= 0.0:
+            ko_probability = 0.0
+        elif 0.85 * damage >= current_hp:
+            ko_probability = 1.0
+        elif damage < current_hp:
+            ko_probability = 0.0
+        else:
+            ko_probability = _clamp_float(
+                (1.0 - current_hp / damage) / 0.15, 0.0, 1.0
+            )
+        return _clamp_float(damage_fraction, 0.0, 1.0), ko_probability
+
+    def _speed_advantage(
+        self, own: object, enemy: object, gen: int
+    ) -> float:
+        own_speed = max(self._stat_value(own, "speed", gen), 1.0)
+        enemy_speed = max(self._stat_value(enemy, "speed", gen), 1.0)
+        return _clamp_float(
+            (own_speed - enemy_speed) / (own_speed + enemy_speed),
+            -1.0,
+            1.0,
+        )
+
+    def _stat_value(self, mon: object, stat: str, gen: int) -> float:
+        attr = {
+            "hp": "hp",
+            "attack": "attack",
+            "defense": "defense",
+            "special_attack": "special_attack",
+            "special_defense": "special_defense",
+            "speed": "speed",
+        }[stat]
+
+        stats = getattr(mon, "stats", None)
+        value = getattr(stats, attr, None) if stats is not None else None
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and value > 0
+        ):
+            base_value = float(value)
+        else:
+            mechanics = getattr(mon, "mechanics", None)
+            base_stats = mechanics.base_stats if mechanics is not None else None
+            base = (
+                getattr(base_stats, attr, None)
+                if base_stats is not None
+                else None
+            )
+            if not isinstance(base, (int, float)) or isinstance(base, bool):
+                species = getattr(mon, "current_species", None) or getattr(
+                    mon, "species", None
+                )
+                base = 80.0
+                if species:
+                    try:
+                        raw = _dex_pokemon(species, gen).get("baseStats", {})
+                        key = {
+                            "hp": "hp",
+                            "attack": "atk",
+                            "defense": "def",
+                            "special_attack": "spa",
+                            "special_defense": "spd",
+                            "speed": "spe",
+                        }[stat]
+                        raw_value = raw.get(key) if isinstance(raw, dict) else None
+                        if (
+                            isinstance(raw_value, (int, float))
+                            and not isinstance(raw_value, bool)
+                        ):
+                            base = float(raw_value)
+                    except (KeyError, TypeError, ValueError):
+                        pass
+            level = getattr(mon, "level", None) or 100
+            if stat == "hp":
+                base_value = (
+                    ((2.0 * float(base) + 31.0) * level) / 100.0 + level + 10.0
+                )
+            else:
+                base_value = (
+                    ((2.0 * float(base) + 31.0) * level) / 100.0 + 5.0
+                )
+
+        if stat != "hp":
+            status = getattr(mon, "status", None)
+            stage_attr = {
+                "attack": "attack_stage",
+                "defense": "defense_stage",
+                "special_attack": "special_attack_stage",
+                "special_defense": "special_defense_stage",
+                "speed": "speed_stage",
+            }.get(stat)
+            stage = (
+                getattr(status, stage_attr, 0)
+                if status is not None and stage_attr
+                else 0
+            )
+            if isinstance(stage, int):
+                multiplier = (
+                    (2.0 + stage) / 2.0
+                    if stage > 1
+                    else 2.0 / (2.0 - stage)
+                )
+                base_value *= multiplier
+        return max(base_value, 1.0)
 
     def _fill_own_move_state(
         self, features: BattleFeatures, move_numeric: Tensor
@@ -1031,6 +1431,11 @@ class BattleTensorizer:
         move_types, move_categories, move_numeric = (
             self._tensorize_move_mechanics(features)
         )
+
+        if self.schema_version >= TENSOR_SCHEMA_VERSION_PROSPECTIVE:
+            self._fill_prospective_features(
+                features, move_numeric, pokemon_numeric
+            )
 
         output = BattleTensors(
             base_species_ids=categorical["base_species_ids"],
@@ -1588,7 +1993,7 @@ class BattleTensorizer:
 
         row[18] = float(must_recharge)
 
-        if schema_version == TENSOR_SCHEMA_VERSION:
+        if schema_version >= TENSOR_SCHEMA_VERSION:
             minor = set(minor_statuses)
             volatile_offset = LEGACY_POKEMON_NUMERIC_DIM
             for index, name in enumerate(VOLATILE_NAMES, start=volatile_offset):
@@ -1641,7 +2046,7 @@ class BattleTensorizer:
         offset += width
         field[offset : offset + width] = global_conditions
 
-        if self.schema_version == TENSOR_SCHEMA_VERSION:
+        if self.schema_version >= TENSOR_SCHEMA_VERSION:
             field[LEGACY_FIELD_NUMERIC_DIM] = float(
                 any(
                     condition.name == "trickroom" and condition.value > 0
@@ -1708,7 +2113,7 @@ class BattleTensorizer:
                 history_move[index] = self._move_token(entry.move)
                 history_actor[index] = self._ref_token(entry.actor)
                 history_target[index] = self._ref_token(entry.target)
-                if self.schema_version == TENSOR_SCHEMA_VERSION:
+                if self.schema_version >= TENSOR_SCHEMA_VERSION:
                     history_reason[index] = self._move_failure_reason_token(
                         entry.failure_reason
                     )
@@ -2053,7 +2458,15 @@ class BattleTensorizer:
                 )
 
 
+def _dex_pokemon(species: str, gen: int) -> dict[str, object]:
+    raw = dex.gen(gen).pokemon(species)
+    if not isinstance(raw, dict):
+        raise TypeError(f"Invalid dex species data for {species!r}: {raw!r}")
+    return raw
+
+
 ## Helpers
+
 def _normalize_base_stat(value: int | None) -> float:
     if value is None:
         return 0.0

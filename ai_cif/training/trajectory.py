@@ -18,6 +18,8 @@ class Decision:
     log_prob: float
     value: float
     oracle_observation: BattleTensors | None = None
+    hp_potential: float = 0.0
+    reward: float = 0.0
 
 
 @dataclass
@@ -49,9 +51,20 @@ class PackedRollout:
     reward_breakdowns: tuple[RewardBreakdown, ...]
 
     oracle_observations: BattleBatch | None = None
+    decision_rewards: Tensor | None = None
 
     def __post_init__(self) -> None:
         decision_count = self.observations.batch_size
+
+        if (
+            self.decision_rewards is not None
+            and self.decision_rewards.shape != (decision_count,)
+        ):
+            raise ValueError(
+                "decision_rewards has shape "
+                f"{tuple(self.decision_rewards.shape)}, "
+                f"expected {(decision_count,)}"
+            )
 
         if (
             self.oracle_observations is not None
@@ -128,6 +141,7 @@ class PackedRollout:
         lengths: list[int] = []
         outcomes: list[float] = []
         rewards: list[float] = []
+        decision_rewards: list[float] = []
 
         for trajectory in trajectories:
             if not trajectory.decisions:
@@ -145,6 +159,9 @@ class PackedRollout:
                 )
 
             decisions.extend(trajectory.decisions)
+            decision_rewards.extend(
+                float(decision.reward) for decision in trajectory.decisions
+            )
 
             lengths.append(len(trajectory.decisions))
 
@@ -175,6 +192,9 @@ class PackedRollout:
         outcomes_tensor = torch.tensor(outcomes, dtype=torch.float32)
 
         rewards_tensor = torch.tensor(rewards, dtype=torch.float32)
+        decision_rewards_tensor = torch.tensor(
+            decision_rewards, dtype=torch.float32
+        )
 
         oracle_items = [decision.oracle_observation for decision in decisions]
 
@@ -207,6 +227,7 @@ class PackedRollout:
             rewards=rewards_tensor,
             reward_breakdowns=tuple(reward_breakdowns),
             oracle_observations=oracle_observations,
+            decision_rewards=decision_rewards_tensor,
         )
 
     @classmethod
@@ -233,6 +254,22 @@ class PackedRollout:
             else None
         )
 
+        has_decision_rewards = [
+            chunk.decision_rewards is not None for chunk in chunks
+        ]
+        decision_rewards = (
+            torch.cat(
+                [
+                    chunk.decision_rewards
+                    for chunk in chunks
+                    if chunk.decision_rewards is not None
+                ],
+                dim=0,
+            )
+            if all(has_decision_rewards)
+            else None
+        )
+
         return cls(
             observations=BattleBatch.cat(
                 [chunk.observations for chunk in chunks]
@@ -253,6 +290,7 @@ class PackedRollout:
                 for breakdown in chunk.reward_breakdowns
             ),
             oracle_observations=oracle_observations,
+            decision_rewards=decision_rewards,
         )
 
 

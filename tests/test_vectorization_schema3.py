@@ -135,6 +135,7 @@ class ImportAndSchemaTests(unittest.TestCase):
     def test_versioned_dimensions_and_checkpoint_defaults(self):
         self.assertEqual(t.DEFAULT_TENSOR_SCHEMA_VERSION, 3)
         self.assertEqual(t.tensor_numeric_dims(3), (31, 10, 33, 18))
+        self.assertEqual(t.tensor_numeric_dims(4), (33, 15, 33, 18))
         self.assertEqual(t.tensor_numeric_dims(2), (25, 4, 32, 18))
         self.assertEqual(t.history_reason_vocab_size(3), 18)
         self.assertEqual(t.history_reason_vocab_size(2), 13)
@@ -149,7 +150,7 @@ class ImportAndSchemaTests(unittest.TestCase):
             {"schema_version": 2, "vocab_gen": 4, "max_history": 32},
         )
 
-        for value in (1, 4, True, "3"):
+        for value in (1, 5, True, "3"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 t.BattleTensorizer(schema_version=cast(int, value))
 

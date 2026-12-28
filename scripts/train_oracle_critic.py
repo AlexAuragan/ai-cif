@@ -251,7 +251,13 @@ async def main() -> None:
 
     device = torch.device("cuda")
 
-    model = create_model(device, MODEL_CONFIG, "transfomer", args.input)
+    model = create_model(
+        device,
+        MODEL_CONFIG,
+        "transfomer",
+        args.input,
+        tensorizer=TENSORIZER,
+    )
     model.eval()
 
     _freeze_non_critic(model)
@@ -283,7 +289,12 @@ async def main() -> None:
     ]
 
     shared_buffer = SharedBattleBuffer.create(
-        slot_count=slot_count, max_history=TENSORIZER.max_history
+        slot_count=slot_count,
+        max_history=TENSORIZER.max_history,
+        pokemon_numeric_dim=TENSORIZER.pokemon_numeric_dim,
+        move_numeric_dim=TENSORIZER.move_numeric_dim,
+        field_numeric_dim=TENSORIZER.field_numeric_dim,
+        history_numeric_dim=TENSORIZER.history_numeric_dim,
     )
 
     inference_broker = PopulationGpuInferenceBroker(

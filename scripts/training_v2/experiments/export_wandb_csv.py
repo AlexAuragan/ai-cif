@@ -63,6 +63,7 @@ COLUMN_ORDER = [
     "reward/own_hp",
     "reward/enemy_damage",
     "reward/speed",
+    "reward/hp_shaping",
     "battle/own_hp_fraction",
     "battle/enemy_hp_fraction",
     "battle/mean_moves",

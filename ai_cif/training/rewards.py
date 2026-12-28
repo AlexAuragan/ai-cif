@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 
 from showdown_sdk.classes.dt import BattleResult
+from showdown_sdk.features import BattleFeatures
 from torch import math
 
 
@@ -11,6 +12,11 @@ class RewardConfig:
     enemy_hp_weight: float  # % hp left
     speed_weight: float  # nb of turn
     speed_scale: float
+
+    # Extra potential-based shaping term. It is deliberately separate from the
+    # terminal weights so two reward profiles can be compared by changing one
+    # coefficient (0.0 reproduces the pre-shaping terminal reward exactly).
+    hp_shaping_weight: float = 0.0
 
     def __post_init__(self) -> None:
         weights = (
@@ -30,6 +36,9 @@ class RewardConfig:
 
         if self.speed_scale <= 0:
             raise ValueError("speed_scale must be > 0")
+
+        if self.hp_shaping_weight < 0.0 or self.hp_shaping_weight > 1.0:
+            raise ValueError("hp_shaping_weight must be in [0, 1]")
 
 
 DEFAULT_REWARD_CONFIG = RewardConfig(
@@ -53,6 +62,44 @@ class RewardBreakdown:
     own_hp_fraction: float
     enemy_hp_fraction: float
     move_count: int
+
+    # Sum of the potential-based shaping rewards distributed over decisions.
+    hp_shaping: float = 0.0
+
+
+def hp_potential_from_features(features: BattleFeatures) -> float:
+    """Potential Phi(s) = (own HP fraction - enemy HP fraction) / 2.
+
+    Unrevealed opponent slots are treated as full HP, which is the correct
+    public-information prior and matches the terminal enemy HP fraction.
+    """
+
+    own_values = [
+        max(0.0, min(1.0, mon.hp_ratio if mon.hp_ratio is not None else 0.0))
+        for mon in features.own_team
+        if mon.present
+    ]
+    own_fraction = sum(own_values) / len(own_values) if own_values else 0.0
+
+    enemy_values = [
+        max(0.0, min(1.0, mon.hp_ratio))
+        if mon.revealed and mon.hp_ratio is not None
+        else 1.0
+        for mon in features.enemy_team
+    ]
+    enemy_fraction = (
+        sum(enemy_values) / len(enemy_values) if enemy_values else 1.0
+    )
+
+    return (own_fraction - enemy_fraction) / 2.0
+
+
+def terminal_hp_potential(
+    own_hp_fraction: float, enemy_hp_fraction: float
+) -> float:
+    """Potential after the battle has terminated."""
+
+    return (own_hp_fraction - enemy_hp_fraction) / 2.0
 
 
 def _own_hp_fraction(result: BattleResult) -> float:

@@ -17,12 +17,8 @@ from ai_cif.model.model import BattleModel, TransformerBattleModel
 from ai_cif.rl.storage import atomic_save
 from ai_cif.vectorization.tensorizer import (
     BASE_STATS_DIM,
-    FIELD_NUMERIC_DIM,
-    HISTORY_NUMERIC_DIM,
     MOVE_CATEGORY_COUNT,
-    MOVE_NUMERIC_DIM,
     MOVES_PER_POKEMON,
-    POKEMON_NUMERIC_DIM,
     TYPE_COUNT,
     BattleTensorizer,
     history_reason_vocab_size,
@@ -30,7 +26,9 @@ from ai_cif.vectorization.tensorizer import (
 )
 
 type AnyBattleModel = BattleModel | TransformerBattleModel
-type Architecture = Literal["mlp", "transformer_v1", "transformer_v2"]
+type Architecture = Literal[
+    "mlp", "transformer_v1", "transformer_v2", "transformer_v3"
+]
 
 CHECKPOINT_FORMAT_VERSION = 2
 
@@ -40,24 +38,39 @@ def create_model(
     model_config: ModelConfig,
     model_type: Literal["mlp", "transfomer"],
     starting_weights: Path | None = None,
+    *,
+    tensorizer: BattleTensorizer | None = None,
 ) -> AnyBattleModel:
     """Create a training model; ``transfomer`` is the historic public alias."""
+    if tensorizer is None:
+        (
+            pokemon_numeric_dim,
+            move_numeric_dim,
+            field_numeric_dim,
+            history_numeric_dim,
+        ) = tensor_numeric_dims(3)
+    else:
+        pokemon_numeric_dim = tensorizer.pokemon_numeric_dim
+        move_numeric_dim = tensorizer.move_numeric_dim
+        field_numeric_dim = tensorizer.field_numeric_dim
+        history_numeric_dim = tensorizer.history_numeric_dim
+
     torch.manual_seed(model_config.seed)
     if model_type == "mlp":
         model = BattleModel(
             config=model_config,
-            pokemon_numeric_feature_count=POKEMON_NUMERIC_DIM,
-            field_numeric_feature_count=FIELD_NUMERIC_DIM,
-            tactical_numeric_feature_count=HISTORY_NUMERIC_DIM,
-            move_numeric_feature_count=MOVE_NUMERIC_DIM,
+            pokemon_numeric_feature_count=pokemon_numeric_dim,
+            field_numeric_feature_count=field_numeric_dim,
+            tactical_numeric_feature_count=history_numeric_dim,
+            move_numeric_feature_count=move_numeric_dim,
         )
     elif model_type == "transfomer":
         model = TransformerBattleModel(
             config=model_config,
-            pokemon_numeric_feature_count=POKEMON_NUMERIC_DIM,
-            field_numeric_feature_count=FIELD_NUMERIC_DIM,
-            tactical_numeric_feature_count=HISTORY_NUMERIC_DIM,
-            move_numeric_feature_count=MOVE_NUMERIC_DIM,
+            pokemon_numeric_feature_count=pokemon_numeric_dim,
+            field_numeric_feature_count=field_numeric_dim,
+            tactical_numeric_feature_count=history_numeric_dim,
+            move_numeric_feature_count=move_numeric_dim,
         )
     else:
         raise ValueError(f"Unknown model type: {model_type!r}")
@@ -108,7 +121,7 @@ def tensorizer_from_metadata(metadata: object | None) -> BattleTensorizer:
         return value
 
     schema_version = integer("schema_version", 2)
-    if schema_version not in (2, 3):
+    if schema_version not in (2, 3, 4):
         raise ValueError(
             f"Unsupported tensorizer schema version: {schema_version!r}"
         )
@@ -249,6 +262,9 @@ def _validate_architecture_state(
         for key in model_state
     )
     has_v1_policy = "policy_head.weight" in model_state
+    has_v3_head = any(
+        key.startswith("move_scoring_head.") for key in model_state
+    )
     if architecture == "mlp":
         return
     if architecture == "transformer_v2" and has_v1_policy:
@@ -256,7 +272,14 @@ def _validate_architecture_state(
             f"Checkpoint {path} declares transformer_v2 but contains V1 "
             "policy_head weights; convert explicitly instead of loading by shape"
         )
-    if architecture == "transformer_v1" and has_v2_heads:
+    if architecture == "transformer_v3" and (
+        has_v1_policy or not has_v3_head or "move_policy_head.weight" in model_state
+    ):
+        raise ValueError(
+            f"Checkpoint {path} declares transformer_v3 but does not have "
+            "the expected shared move_scoring_head weights"
+        )
+    if architecture == "transformer_v1" and (has_v2_heads or has_v3_head):
         detail = "metadata-less V2 weights" if legacy else "V2 policy heads"
         raise ValueError(
             f"Checkpoint {path} contains {detail}; save explicit "
@@ -417,7 +440,11 @@ def _config_for_architecture(
             return replace(config, bounded_value_output=True)
         return config
 
-    expected_version = 1 if architecture == "transformer_v1" else 2
+    expected_version = {
+        "transformer_v1": 1,
+        "transformer_v2": 2,
+        "transformer_v3": 3,
+    }[architecture]
     if isinstance(raw_config, Mapping):
         declared_version = raw_config.get(
             "transformer_version", expected_version
@@ -438,6 +465,10 @@ def _config_for_architecture(
 
     if architecture == "transformer_v1":
         return replace(config, transformer_version=1, bounded_value_output=True)
+    if architecture == "transformer_v3":
+        return replace(
+            config, transformer_version=3, bounded_value_output=False
+        )
     return replace(config, transformer_version=2)
 
 
@@ -566,7 +597,12 @@ def load_model_checkpoint(
             )
         metadata_inferred = True
     else:
-        if raw_architecture not in ("mlp", "transformer_v1", "transformer_v2"):
+        if raw_architecture not in (
+            "mlp",
+            "transformer_v1",
+            "transformer_v2",
+            "transformer_v3",
+        ):
             raise ValueError(
                 f"Checkpoint {checkpoint_path} has unsupported architecture "
                 f"{raw_architecture!r}"
@@ -590,9 +626,10 @@ def load_model_checkpoint(
         and isinstance(raw_config, Mapping)
         and raw_config.get("bounded_value_output") is False
     )
-    if (raw_architecture == "transformer_v2" or current_mlp) and not isinstance(
-        metadata, Mapping
-    ):
+    if (
+        raw_architecture in ("transformer_v2", "transformer_v3")
+        or current_mlp
+    ) and not isinstance(metadata, Mapping):
         raise ValueError(
             f"Current checkpoint {checkpoint_path} is missing tensorizer "
             "metadata; refusing to assume legacy schema 2"
@@ -687,7 +724,12 @@ def save_checkpoint(
     path.parent.mkdir(parents=True, exist_ok=True)
 
     architecture = getattr(model, "architecture", None)
-    if architecture not in ("mlp", "transformer_v1", "transformer_v2"):
+    if architecture not in (
+        "mlp",
+        "transformer_v1",
+        "transformer_v2",
+        "transformer_v3",
+    ):
         raise TypeError(f"Model has no valid architecture metadata: {model!r}")
     if type(iteration) is not int or iteration < 0:
         raise ValueError(

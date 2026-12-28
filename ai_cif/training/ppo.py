@@ -139,6 +139,8 @@ def compute_gae(
     advantages = torch.empty_like(old_values)
     returns = torch.empty_like(old_values)
 
+    decision_rewards = rollout.decision_rewards
+
     offset = 0
 
     for trajectory_index, trajectory_length_tensor in enumerate(
@@ -159,7 +161,16 @@ def compute_gae(
         for local_index in range(trajectory_length - 1, -1, -1):
             is_terminal = local_index == trajectory_length - 1
 
-            reward = terminal_reward if is_terminal else zero
+            step_reward = (
+                zero
+                if decision_rewards is None
+                else decision_rewards[offset + local_index].to(
+                    device=values.device, dtype=values.dtype
+                )
+            )
+            reward = step_reward + (
+                terminal_reward if is_terminal else zero
+            )
 
             value = values[local_index]
 

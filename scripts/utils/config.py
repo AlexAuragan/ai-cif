@@ -27,6 +27,7 @@ REWARD_TYPES = {
     "enemy_hp_weight": float,
     "speed_weight": float,
     "speed_scale": float,
+    "hp_shaping_weight": float,
 }
 
 RUNNING_TYPES = {
