@@ -604,3 +604,47 @@ The unit tests compile each wrapper, run every `--help`, exercise BC option
 propagation with a complete small-manifest layout, verify same-named evaluation
 checkpoint selection, and check nested `ai_cif` package discovery. A wheel
 build/package-content inspection is also useful before publishing a dist.
+
+### Ranger overnight ablation
+
+From the repository root, run four independent single-member experiments
+from the same newly warmed critic (default: 300 PPO updates each):
+
+```bash
+bash scripts/training_v3/experiments/run_ranger_ablation.sh ranger-overnight
+```
+
+The four combinations are rollout battles 256/128 and PPO epochs 2/4.
+All use the same actor checkpoint, reward, team seed, opponents and optimiser
+settings apart from the two tested parameters. Recovery updates are disabled
+to keep the nominal number of PPO iterations comparable. The script runs
+stage 5 on the initial actor and four final checkpoints, writing a score CSV
+to `experiments/ranger-overnight/scores.csv`. Use a new prefix for a new
+experiment; rerun the identical invocation after an interruption to resume.
+
+By default, stage 3 and stage 4 both use the V3 HP-only terminal reward.
+Any reward fields supported by stage 4 can also be passed to stage 3 with
+`--set-reward`. The ablation passes the same overrides to both stages.
+For example, to test shaping only instead:
+
+```bash
+bash scripts/training_v3/experiments/run_ranger_ablation.sh ranger-shaping-ablation \
+  outcome_weight=0 own_hp_weight=0 enemy_hp_weight=0 speed_weight=0 hp_shaping_weight=1
+```
+
+Environment overrides: `RANGER_STEPS` (multiple of 10, default 300),
+`RANGER_INPUT` (default `checkpoints/bc-v3/best.pt`),
+`RANGER_WARMUP_BATTLES` (default 5000) and `RANGER_EVAL_BATTLES`
+(default 1000 per matchup).
+
+Export the training histories and optionally publish the final evaluation:
+
+```bash
+uv run --no-sync scripts/training_v3/06_log_evaluation_to_wandb.py \
+  --scores experiments/ranger-overnight/scores.csv --wandb-name ranger-overnight-eval
+uv run --no-sync scripts/training_v3/experiments/export_wandb_ranger.py \
+  --prefix ranger-overnight --output experiments/ranger-overnight
+```
+
+Compare win rates against the initial model and fixed baselines at equal
+PPO steps, equal environment battle counts, and per hour of training.

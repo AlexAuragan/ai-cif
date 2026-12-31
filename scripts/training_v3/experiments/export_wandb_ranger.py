@@ -17,6 +17,7 @@ Outputs (under experiments/ranger-1k/):
 
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 import math
@@ -28,7 +29,6 @@ import wandb
 
 PROJECT = "ai-cif"
 OUT = Path(__file__).resolve().parents[3] / "experiments" / "ranger-1k"
-V3_RUNS = ["ranger-1", "ranger-256-1", "ranger-shaping-1"]
 
 
 def _clean(value):
@@ -52,20 +52,19 @@ def _step_of(row: dict) -> float | None:
 
 
 def _history(api_run) -> list[dict]:
-    rows = list(api_run.history(keys=None, pandas=False, samples=100000))
     by_step: dict[float, dict] = {}
-    for row in rows:
+    # W&B writes training and evaluation as separate rows at one population
+    # step. Merge their non-null fields in logging order (latest value wins).
+    for row in api_run.scan_history():
         step = _step_of(row)
         if step is None:
             continue
-        existing = by_step.get(step)
-        if existing is None:
-            by_step[step] = row
-            continue
-        if sum(v is not None for v in row.values()) > sum(
-            v is not None for v in existing.values()
-        ):
-            by_step[step] = row
+        existing = by_step.setdefault(step, {})
+        for key, value in row.items():
+            if value is not None and not (
+                isinstance(value, float) and math.isnan(value)
+            ):
+                existing[key] = value
     return [by_step[step] for step in sorted(by_step)]
 
 
@@ -179,14 +178,19 @@ def _download_artifact_table(api_run, out_csv: Path) -> None:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--prefix", default="ranger")
+    parser.add_argument("--output", type=Path, default=OUT)
+    args = parser.parse_args()
+    out = args.output
     app = wandb.Api(timeout=120)
     all_runs = list(app.runs(PROJECT))
     by_name: dict[str, list] = {}
     for run in all_runs:
         by_name.setdefault(run.name, []).append(run)
 
-    OUT.mkdir(parents=True, exist_ok=True)
-    legacy_dir = OUT / "legacy"
+    out.mkdir(parents=True, exist_ok=True)
+    legacy_dir = out / "legacy"
     legacy_dir.mkdir(exist_ok=True)
 
     metadata_rows: list[dict] = []
@@ -195,20 +199,19 @@ def main() -> None:
     combined_rows: list[tuple[str, dict]] = []
     exported_ids: set[str] = set()
 
-    for name in V3_RUNS:
+    for name in sorted(by_name):
+        if not name.startswith(args.prefix) or name.endswith("-eval"):
+            continue
         candidates = [
             run
             for run in by_name.get(name, [])
             if run.config.get("population_checkpoint_schema")
             == "transformer-v3+tensorizer-v4"
         ]
-        if not candidates:
-            print(f"MISSING training run {name}")
-            continue
         for api_run in candidates:
             exported_ids.add(api_run.id)
             columns, rows = _export_history(
-                api_run, OUT / f"{name}__{api_run.id}.csv"
+                api_run, out / f"{name}__{api_run.id}.csv"
             )
             metadata_rows.append(_metadata_row(api_run, rows, legacy=False))
             configs[api_run.id] = dict(api_run.config)
@@ -218,7 +221,7 @@ def main() -> None:
             combined_rows.extend((api_run.name, row) for row in rows)
 
     for name, runs in sorted(by_name.items()):
-        if not name.startswith("ranger") or name.endswith("-eval"):
+        if not name.startswith(args.prefix) or name.endswith("-eval"):
             continue
         for api_run in runs:
             if api_run.id in exported_ids:
@@ -239,7 +242,7 @@ def main() -> None:
         ordered = [k for k in preferred if k in combined_columns] + [
             k for k in sorted(combined_columns) if k not in preferred
         ]
-        with (OUT / "combined_training.csv").open("w", newline="") as handle:
+        with (out / "combined_training.csv").open("w", newline="") as handle:
             writer = csv.writer(handle)
             writer.writerow(["run", *ordered])
             for run_name, row in combined_rows:
@@ -253,7 +256,7 @@ def main() -> None:
 
     if metadata_rows:
         fieldnames = list(metadata_rows[0].keys())
-        with (OUT / "run_metadata.csv").open("w", newline="") as handle:
+        with (out / "run_metadata.csv").open("w", newline="") as handle:
             writer = csv.DictWriter(handle, fieldnames=fieldnames)
             writer.writeheader()
             for row in metadata_rows:
@@ -261,13 +264,13 @@ def main() -> None:
         print(f"wrote run_metadata.csv: {len(metadata_rows)} rows")
 
     for name, runs in sorted(by_name.items()):
-        if "ranger" not in name or not name.endswith("-eval"):
+        if not name.startswith(args.prefix) or not name.endswith("-eval"):
             continue
         for api_run in runs:
             tag = name if len(runs) == 1 else f"{name}-{api_run.id}"
-            summary_path = OUT / f"eval-{tag}_summary.csv"
-            config_path = OUT / f"eval-{tag}_config.json"
-            details_path = OUT / f"eval-{tag}_details.csv"
+            summary_path = out / f"eval-{tag}_summary.csv"
+            config_path = out / f"eval-{tag}_config.json"
+            details_path = out / f"eval-{tag}_details.csv"
             with summary_path.open("w", newline="") as handle:
                 writer = csv.writer(handle)
                 writer.writerow(["metric", "value"])
@@ -287,10 +290,10 @@ def main() -> None:
             _download_artifact_table(api_run, details_path)
             configs[f"eval:{api_run.id}"] = dict(api_run.config)
 
-    (OUT / "run_configs.json").write_text(
+    (out / "run_configs.json").write_text(
         json.dumps(configs, indent=2, sort_keys=True, default=str) + "\n"
     )
-    print(f"Outputs in {OUT}")
+    print(f"Outputs in {out}")
 
 
 if __name__ == "__main__":

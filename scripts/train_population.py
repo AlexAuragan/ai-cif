@@ -458,6 +458,16 @@ def make_historical_pool(
 
     rng = random.Random(team_seed + current_iteration * 1_000_003)
 
+    # With one member, the latest round snapshot is already the current
+    # opponent. Keep older snapshots only (the initial baseline is the sole
+    # available historical opponent at the start of training).
+    if population_size == 1:
+        if active_member_index is not None and active_member_index != 1:
+            raise ValueError("active_member_index is outside the population")
+        snapshots = snapshots[:-1]
+        if not snapshots:
+            return pool
+
     # Guarantee genuine own-history self-play. The single shared baseline is a
     # fixed opponent, not a substitute for the active member's old checkpoint.
     if active_member_index is not None:

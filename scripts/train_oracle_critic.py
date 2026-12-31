@@ -4,6 +4,7 @@ import multiprocessing
 import os
 import tempfile
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict
 from pathlib import Path
 
 import torch
@@ -21,6 +22,7 @@ from scripts.train_population import (
     PopulationGpuInferenceBroker,
     collect_trajectories_multiprocess,
     population_gpu_worker_initializer,
+    reward_config_with_overrides,
 )
 from scripts.utils.gpu import SharedBattleBuffer
 from scripts.utils.model import create_model, save_checkpoint
@@ -51,6 +53,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--max-grad-norm", type=float, default=0.5)
     parser.add_argument("--team-seed", type=int, default=42)
+    parser.add_argument(
+        "--set-reward", nargs="*", default=[], metavar="KEY=VALUE"
+    )
     return parser.parse_args()
 
 
@@ -99,7 +104,7 @@ def _assert_non_critic_unchanged(
 
 
 def _terminal_targets(rollout: PackedRollout) -> Tensor:
-    """Monte-Carlo value targets for critic warmup."""
+    """Undiscounted reward-to-go, including per-decision HP shaping."""
 
     targets = torch.empty(rollout.decision_count, dtype=torch.float32)
 
@@ -111,6 +116,9 @@ def _terminal_targets(rollout: PackedRollout) -> Tensor:
         length = int(length_tensor.item())
         end = offset + length
         targets[offset:end] = rollout.rewards[trajectory_index]
+        if rollout.decision_rewards is not None:
+            rewards = rollout.decision_rewards[offset:end]
+            targets[offset:end] += rewards.flip(0).cumsum(0).flip(0)
         offset = end
 
     if offset != rollout.decision_count:
@@ -229,6 +237,9 @@ def _train_critic(
 
 async def main() -> None:
     args = parse_args()
+    reward_config = reward_config_with_overrides(
+        reward_config=REWARD_CONFIG, overrides=args.set_reward
+    )
 
     if args.battles <= 0:
         raise ValueError("--battles must be positive")
@@ -356,7 +367,7 @@ async def main() -> None:
                     battle_lanes=RUNNING_CONFIG.battle_lanes,
                     phase_id=phase_id,
                     temporary_directory=temporary_directory,
-                    reward_config=REWARD_CONFIG,
+                    reward_config=reward_config,
                     tensorizer=TENSORIZER,
                     opponent_choices=opponent_choices,
                     active_slot_count=active_slot_count,
@@ -431,12 +442,7 @@ async def main() -> None:
                 "learning_rate": args.learning_rate,
                 "max_grad_norm": args.max_grad_norm,
                 "team_seed": args.team_seed,
-                "reward": {
-                    "outcome_weight": REWARD_CONFIG.outcome_weight,
-                    "own_hp_weight": REWARD_CONFIG.own_hp_weight,
-                    "enemy_hp_weight": REWARD_CONFIG.enemy_hp_weight,
-                    "speed_weight": REWARD_CONFIG.speed_weight,
-                },
+                "reward": asdict(reward_config),
             }
         },
     )

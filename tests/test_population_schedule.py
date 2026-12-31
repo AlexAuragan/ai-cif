@@ -283,8 +283,26 @@ class PopulationGrowthTests(unittest.TestCase):
             refs = population.make_historical_pool(
                 current_iteration=1020, team_seed=42, active_member_index=1
             )
-            self.assertIn((1, 1020), refs)
+            self.assertNotIn((1, 1020), refs)
             self.assertIn((1, 1010), refs)
+            self.assertEqual(
+                population.make_historical_pool(
+                    current_iteration=1000, team_seed=42, active_member_index=1
+                ),
+                [(1, 1000)],
+            )
+            self.assertEqual(
+                population.make_historical_pool(
+                    current_iteration=1010, team_seed=42, active_member_index=1
+                ),
+                [(1, 1000)],
+            )
+            later = population.make_historical_pool(
+                current_iteration=1050, team_seed=42, active_member_index=1
+            )
+            self.assertNotIn((1, 1050), later)
+            self.assertIn((1, 1040), later)
+            self.assertEqual(len(later), 3)
             choices = population.make_opponent_schedule(
                 battles=40,
                 active_member_index=1,

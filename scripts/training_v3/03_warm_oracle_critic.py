@@ -58,6 +58,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--learning-rate", type=positive_float, default=1e-4)
     parser.add_argument("--max-grad-norm", type=positive_float, default=0.5)
     parser.add_argument("--team-seed", type=int, default=42)
+    parser.add_argument(
+        "--set-reward",
+        nargs="*",
+        default=[],
+        metavar="KEY=VALUE",
+        help="Reward overrides (same defaults and fields as V3 stage 4)",
+    )
 
     runtime = parser.add_argument_group("small VM runtime overrides")
     runtime.add_argument("--url", help="Showdown websocket URL")
@@ -101,6 +108,14 @@ def main() -> None:
     upstream.MODEL_CONFIG = replace(
         upstream.MODEL_CONFIG, transformer_version=3
     )
+    upstream.REWARD_CONFIG = replace(
+        upstream.REWARD_CONFIG,
+        outcome_weight=0.0,
+        own_hp_weight=0.5,
+        enemy_hp_weight=0.5,
+        speed_weight=0.0,
+        hp_shaping_weight=0.0,
+    )
 
     overrides = {
         key: value
@@ -136,6 +151,8 @@ def main() -> None:
         str(args.max_grad_norm),
         "--team-seed",
         str(args.team_seed),
+        "--set-reward",
+        *args.set_reward,
     ]
     sys.argv = upstream_argv
     asyncio.run(upstream.main())
