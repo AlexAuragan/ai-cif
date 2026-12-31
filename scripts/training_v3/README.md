@@ -11,12 +11,14 @@ configuration and model encoding:
 - **Population defaults (review Phase 1/2):** population size 1, historical
   pool 3, evaluation interval 100, evaluation history limit 3, learning rate
   `7.5e-5`, and HP-only terminal reward (`outcome=0, own_hp=0.5, enemy_hp=0.5`).
-- **Extra reward component:** `RewardConfig.hp_shaping_weight` enables
-  potential-based HP shaping (`Phi=(own_hp-enemy_hp)/2`) as a separately
-  weighted term, logged as `reward/hp_shaping`. Compare profiles with e.g.
-  `--set-reward outcome_weight=0 own_hp_weight=0.5 enemy_hp_weight=0.5
-  hp_shaping_weight=0.25` or per-member `--member-reward` overrides.
-  `hp_shaping_weight=0` reproduces the old terminal-only reward exactly.
+- **Potential-based HP shaping:** `RewardConfig.hp_shaping_weight` enables
+  HP potential shaping (`Phi=(own_hp-enemy_hp)/2`). It shares the reward
+  budget with the other weights (all five must sum to <= 1), logged as
+  `reward/hp_shaping`. Compare profiles with e.g.
+  `--set-reward outcome_weight=0 own_hp_weight=0.25 enemy_hp_weight=0.25
+  speed_weight=0 hp_shaping_weight=0.5` or per-member `--member-reward`
+  overrides. `hp_shaping_weight=0` reproduces the old terminal-only reward
+  exactly.
 
 V3 checkpoints are schema-4/`transformer_v3` and are not compatible with
 V2/schema-3 checkpoints in `training_v2`. Start from a fresh V3 dataset

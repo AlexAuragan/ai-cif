@@ -1,0 +1,13 @@
+{
+  "checkpoints": 4,
+  "iterations": [
+    2000
+  ],
+  "members": [
+    "ranger-1",
+    "ranger-256-1",
+    "ranger-shaping-fixed-1",
+    "ranger-shaping1-1"
+  ],
+  "scores": "/home/alex/Projects/ai-cif/experiments/ranger-1k/scores.csv"
+}

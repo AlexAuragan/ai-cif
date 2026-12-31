@@ -1,0 +1,291 @@
+{
+  "aijzt25n": {
+    "dtpo": {
+      "clip_epsilon": 0.2,
+      "gamma": 0.99,
+      "learning_rate": 1,
+      "max_depth": null,
+      "max_leaf_nodes": 32,
+      "normalize_advantage": true,
+      "policy_updates": 1,
+      "value_epochs": 4,
+      "value_hidden_dim": 128,
+      "value_learning_rate": 0.0003,
+      "value_minibatch_size": 256
+    },
+    "reward": {
+      "enemy_hp_weight": 0.3,
+      "outcome_weight": 0.2,
+      "own_hp_weight": 0.3,
+      "speed_scale": 40,
+      "speed_weight": 0
+    },
+    "rollout_inference_device": "cpu",
+    "running": {
+      "battle_lanes": 10,
+      "checkpoint_dir": "checkpoints",
+      "format": "gen1randombattle",
+      "gpu_batch_size": 128,
+      "gpu_batch_wait_ms": 0,
+      "threads": 1,
+      "url": "ws://192.168.1.22:8000/showdown/websocket",
+      "wandb_entity": null,
+      "wandb_project": "ai-cif",
+      "workers": 20
+    },
+    "training": {
+      "eval_battles": 1000,
+      "eval_interval": 10,
+      "iterations": 1000,
+      "rollout_battles": 1000,
+      "team_seed": 42
+    },
+    "training_device": "cuda",
+    "tree_feature_count": 4073,
+    "value_parameter_count": 538113
+  },
+  "byb7lb9s": {
+    "benchmark_drop_tolerance": 0.02,
+    "eval_battles_per_opponent": 200,
+    "eval_competitor_history_per_snapshot": 1,
+    "eval_history_snapshot_limit": 3,
+    "historical_pool_size": 3,
+    "initial_step": 1000,
+    "initial_weights": "/home/alex/Projects/ai-cif/checkpoints/critic-warmup-v3/critic.pt",
+    "last_step": 2000,
+    "max_recovery_blocks": 2,
+    "member_join_iterations": {
+      "1": 1000
+    },
+    "model_index": 1,
+    "parameter_count": 3847300,
+    "population_checkpoint_schema": "transformer-v3+tensorizer-v4",
+    "population_growth_schedule": [
+      [
+        1000,
+        1
+      ]
+    ],
+    "population_prefix": "ranger-256",
+    "population_size": 1,
+    "ppo": {
+      "clip_epsilon": 0.2,
+      "entropy_coef": 0.001,
+      "epochs": 2,
+      "gae_lambda": 0.98,
+      "gamma": 1,
+      "kl_ratio_threshold": 1.5,
+      "kl_target": 0.02,
+      "learning_rate": 7.5e-05,
+      "max_grad_norm": 0.5,
+      "minibatch_size": 352,
+      "public_value_coef": 0.5,
+      "value_coef": 0.5
+    },
+    "recovery_updates_per_block": 10,
+    "resumed_from_population_step": 1000,
+    "resumed_from_ppo_updates": 0,
+    "reward": {
+      "enemy_hp_weight": 0.5,
+      "hp_shaping_weight": 0,
+      "outcome_weight": 0,
+      "own_hp_weight": 0.5,
+      "speed_scale": 40,
+      "speed_weight": 0
+    },
+    "running": {
+      "battle_lanes": 7,
+      "checkpoint_dir": "checkpoints",
+      "eval_battle_lanes": 20,
+      "format": "gen4randombattle",
+      "gpu_batch_size": 96,
+      "gpu_batch_wait_ms": 1,
+      "threads": 2,
+      "url": "ws://192.168.1.22:8000/showdown/websocket",
+      "wandb_entity": null,
+      "wandb_project": "ai-cif",
+      "workers": 20
+    },
+    "steps_per_round": 10,
+    "training": {
+      "eval_battles": 1000,
+      "eval_interval": 100,
+      "iterations": 2000,
+      "rollout_battles": 256,
+      "team_seed": 42
+    },
+    "training_opponent_weights": {
+      "current": 0.425,
+      "historical": 0.425,
+      "simple_heuristics": 0.15
+    },
+    "wandb_run_prefix": null
+  },
+  "d9q44yhb": {
+    "benchmark_drop_tolerance": 0.02,
+    "eval_battles_per_opponent": 200,
+    "eval_competitor_history_per_snapshot": 1,
+    "eval_history_snapshot_limit": 3,
+    "historical_pool_size": 3,
+    "initial_step": 1000,
+    "initial_weights": "/home/alex/Projects/ai-cif/checkpoints/critic-warmup-v3/critic.pt",
+    "last_step": 2000,
+    "max_recovery_blocks": 2,
+    "member_join_iterations": {
+      "1": 1000
+    },
+    "model_index": 1,
+    "parameter_count": 3847300,
+    "population_checkpoint_schema": "transformer-v3+tensorizer-v4",
+    "population_growth_schedule": [
+      [
+        1000,
+        1
+      ]
+    ],
+    "population_prefix": "ranger-shaping-fixed",
+    "population_size": 1,
+    "ppo": {
+      "clip_epsilon": 0.2,
+      "entropy_coef": 0.001,
+      "epochs": 2,
+      "gae_lambda": 0.98,
+      "gamma": 1,
+      "kl_ratio_threshold": 1.5,
+      "kl_target": 0.02,
+      "learning_rate": 7.5e-05,
+      "max_grad_norm": 0.5,
+      "minibatch_size": 352,
+      "public_value_coef": 0.5,
+      "value_coef": 0.5
+    },
+    "recovery_updates_per_block": 10,
+    "resumed_from_population_step": 1000,
+    "resumed_from_ppo_updates": 0,
+    "reward": {
+      "enemy_hp_weight": 0,
+      "hp_shaping_weight": 1,
+      "outcome_weight": 0,
+      "own_hp_weight": 0,
+      "speed_scale": 40,
+      "speed_weight": 0
+    },
+    "running": {
+      "battle_lanes": 7,
+      "checkpoint_dir": "checkpoints",
+      "eval_battle_lanes": 20,
+      "format": "gen4randombattle",
+      "gpu_batch_size": 96,
+      "gpu_batch_wait_ms": 1,
+      "threads": 2,
+      "url": "ws://192.168.1.22:8000/showdown/websocket",
+      "wandb_entity": null,
+      "wandb_project": "ai-cif",
+      "workers": 20
+    },
+    "steps_per_round": 10,
+    "training": {
+      "eval_battles": 1000,
+      "eval_interval": 100,
+      "iterations": 2000,
+      "rollout_battles": 256,
+      "team_seed": 42
+    },
+    "training_opponent_weights": {
+      "current": 0.425,
+      "historical": 0.425,
+      "simple_heuristics": 0.15
+    },
+    "wandb_run_prefix": null
+  },
+  "eval:c2kez3q3": {
+    "checkpoints": 4,
+    "iterations": [
+      2000
+    ],
+    "members": [
+      "ranger-1",
+      "ranger-256-1",
+      "ranger-shaping-fixed-1",
+      "ranger-shaping1-1"
+    ],
+    "scores": "/home/alex/Projects/ai-cif/experiments/ranger-1k/scores.csv"
+  },
+  "yi1p0b7n": {
+    "benchmark_drop_tolerance": 0.02,
+    "eval_battles_per_opponent": 200,
+    "eval_competitor_history_per_snapshot": 1,
+    "eval_history_snapshot_limit": 3,
+    "historical_pool_size": 3,
+    "initial_step": 1000,
+    "initial_weights": "/home/alex/Projects/ai-cif/checkpoints/critic-warmup-v3/critic.pt",
+    "last_step": 2000,
+    "max_recovery_blocks": 2,
+    "member_join_iterations": {
+      "1": 1000
+    },
+    "model_index": 1,
+    "parameter_count": 3847300,
+    "population_checkpoint_schema": "transformer-v3+tensorizer-v4",
+    "population_growth_schedule": [
+      [
+        1000,
+        1
+      ]
+    ],
+    "population_prefix": "ranger",
+    "population_size": 1,
+    "ppo": {
+      "clip_epsilon": 0.2,
+      "entropy_coef": 0.001,
+      "epochs": 2,
+      "gae_lambda": 0.98,
+      "gamma": 1,
+      "kl_ratio_threshold": 1.5,
+      "kl_target": 0.02,
+      "learning_rate": 7.5e-05,
+      "max_grad_norm": 0.5,
+      "minibatch_size": 352,
+      "public_value_coef": 0.5,
+      "value_coef": 0.5
+    },
+    "recovery_updates_per_block": 10,
+    "resumed_from_population_step": 1000,
+    "resumed_from_ppo_updates": 0,
+    "reward": {
+      "enemy_hp_weight": 0.5,
+      "hp_shaping_weight": 0,
+      "outcome_weight": 0,
+      "own_hp_weight": 0.5,
+      "speed_scale": 40,
+      "speed_weight": 0
+    },
+    "running": {
+      "battle_lanes": 7,
+      "checkpoint_dir": "checkpoints",
+      "eval_battle_lanes": 20,
+      "format": "gen4randombattle",
+      "gpu_batch_size": 96,
+      "gpu_batch_wait_ms": 1,
+      "threads": 2,
+      "url": "ws://192.168.1.22:8000/showdown/websocket",
+      "wandb_entity": null,
+      "wandb_project": "ai-cif",
+      "workers": 20
+    },
+    "steps_per_round": 10,
+    "training": {
+      "eval_battles": 1000,
+      "eval_interval": 100,
+      "iterations": 2000,
+      "rollout_battles": 512,
+      "team_seed": 42
+    },
+    "training_opponent_weights": {
+      "current": 0.425,
+      "historical": 0.425,
+      "simple_heuristics": 0.15
+    },
+    "wandb_run_prefix": null
+  }
+}

@@ -300,8 +300,9 @@ def _run(args: argparse.Namespace) -> None:
     )
     # Default profile: HP-only terminal reward (no outcome, no speed). Compare
     # shaped vs terminal-only profiles via --set-reward/--member-reward, e.g.
-    # --set-reward outcome_weight=0 own_hp_weight=0.5 enemy_hp_weight=0.5 \
-    #   hp_shaping_weight=0.25
+    # --set-reward outcome_weight=0 own_hp_weight=0.25 enemy_hp_weight=0.25 \
+    #   hp_shaping_weight=0.5
+    # All reward weights including hp_shaping_weight must sum to <= 1.
     upstream.REWARD_CONFIG = replace(
         upstream.REWARD_CONFIG,
         outcome_weight=0.0,

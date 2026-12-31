@@ -13,9 +13,8 @@ class RewardConfig:
     speed_weight: float  # nb of turn
     speed_scale: float
 
-    # Extra potential-based shaping term. It is deliberately separate from the
-    # terminal weights so two reward profiles can be compared by changing one
-    # coefficient (0.0 reproduces the pre-shaping terminal reward exactly).
+    # Potential-based HP shaping coefficient. It shares the same reward budget
+    # as the terminal weights below: all five weights must sum to <= 1.
     hp_shaping_weight: float = 0.0
 
     def __post_init__(self) -> None:
@@ -24,6 +23,7 @@ class RewardConfig:
             self.own_hp_weight,
             self.enemy_hp_weight,
             self.speed_weight,
+            self.hp_shaping_weight,
         )
 
         if any(weight < 0.0 for weight in weights):
@@ -31,14 +31,13 @@ class RewardConfig:
 
         total_weight = sum(weights)
 
-        if total_weight > 1.0:
-            raise ValueError("Reward weights must sum to <= 1")
+        if total_weight > 1.0 + 1e-9:
+            raise ValueError(
+                "Reward weights (including hp_shaping_weight) must sum to <= 1"
+            )
 
         if self.speed_scale <= 0:
             raise ValueError("speed_scale must be > 0")
-
-        if self.hp_shaping_weight < 0.0 or self.hp_shaping_weight > 1.0:
-            raise ValueError("hp_shaping_weight must be in [0, 1]")
 
 
 DEFAULT_REWARD_CONFIG = RewardConfig(
