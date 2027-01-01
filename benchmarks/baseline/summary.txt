@@ -1,0 +1,5 @@
+objective=battles_per_second (higher is better)
+trials=3 successful=3
+1. trial=2 battles_per_second=17.3854 median_step_seconds=29.45 battles_per_second=17.3854 running.workers=20 running.threads=2 running.battle_lanes=7 running.gpu_batch_size=96 running.gpu_batch_wait_ms=1.0 training.rollout_battles=512 ppo.epochs=2 ppo.minibatch_size=352
+2. trial=1 battles_per_second=17.3559 median_step_seconds=29.5 battles_per_second=17.3559 running.workers=20 running.threads=2 running.battle_lanes=7 running.gpu_batch_size=96 running.gpu_batch_wait_ms=1.0 training.rollout_battles=512 ppo.epochs=2 ppo.minibatch_size=352
+3. trial=3 battles_per_second=17.1812 median_step_seconds=29.8 battles_per_second=17.1812 running.workers=20 running.threads=2 running.battle_lanes=7 running.gpu_batch_size=96 running.gpu_batch_wait_ms=1.0 training.rollout_battles=512 ppo.epochs=2 ppo.minibatch_size=352

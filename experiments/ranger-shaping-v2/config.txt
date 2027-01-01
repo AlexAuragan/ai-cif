@@ -1,0 +1,1 @@
+f6439e9d729fb7fe641f15671f919bc3b32839caa5ad9ffd2b214b5591fc556c\ \ checkpoints/bc-v3/best.pt 300 5000 1000 outcome_weight=0 own_hp_weight=0 enemy_hp_weight=0 speed_weight=0 hp_shaping_weight=1 

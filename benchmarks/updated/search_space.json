@@ -1,0 +1,45 @@
+{
+  "ppo.epochs": {
+    "max": 6,
+    "min": 1,
+    "type": "int"
+  },
+  "ppo.minibatch_size": {
+    "max": 384,
+    "min": 128,
+    "step": 32,
+    "type": "int"
+  },
+  "running.battle_lanes": {
+    "max": 12,
+    "min": 3,
+    "type": "int"
+  },
+  "running.gpu_batch_size": {
+    "max": 256,
+    "min": 32,
+    "step": 16,
+    "type": "int"
+  },
+  "running.gpu_batch_wait_ms": {
+    "max": 4.5,
+    "min": 0.25,
+    "type": "float"
+  },
+  "running.threads": {
+    "max": 3,
+    "min": 1,
+    "type": "int"
+  },
+  "running.workers": {
+    "max": 25,
+    "min": 10,
+    "type": "int"
+  },
+  "training.rollout_battles": {
+    "max": 1024,
+    "min": 96,
+    "step": 32,
+    "type": "int"
+  }
+}

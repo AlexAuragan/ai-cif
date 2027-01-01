@@ -1,0 +1,30 @@
+{
+  "created_at": "2026-12-28T14:59:10+0100",
+  "python": "3.14.0",
+  "platform": "Linux-7.3.8-arch1-1-x86_64-with-glibc2.44",
+  "cpu_count": 20,
+  "torch": "2.14.1+rocm7.2",
+  "torch_cuda_version": null,
+  "torch_hip_version": "7.2.53211",
+  "cuda_available": true,
+  "device_name": "AMD Radeon RX 7600",
+  "initial_weights": "/home/alex/Projects/ai-cif/checkpoints/critic-warmup/critic.pt",
+  "random_initial_weights": false,
+  "population_size": 2,
+  "iterations_per_member": 3,
+  "objective": "battles_per_second",
+  "seed": 42,
+  "backend": "local",
+  "trials": 20,
+  "argv": [
+    "scripts/training_v2/00_benchmark.py",
+    "--configs-file",
+    "bench_configs/production.json",
+    "--repeats",
+    "3",
+    "--iterations",
+    "3",
+    "--output-dir",
+    "benchmarks/baseline"
+  ]
+}

@@ -1,0 +1,4 @@
+trial,running.workers,running.threads,running.battle_lanes,running.gpu_batch_size,running.gpu_batch_wait_ms,training.rollout_battles,ppo.epochs,ppo.minibatch_size,status,returncode,wall_seconds,iteration_count,steady_iteration_count,median_step_seconds,mean_step_seconds,median_rollout_seconds,mean_rollout_seconds,median_ppo_seconds,mean_ppo_seconds,median_overhead_seconds,mean_overhead_seconds,battles_per_second,rollout_battles_per_second,error
+1,20,2,7,96,1.0,512,2,352,success,0,194.1165,6,4,29.5,29.625,22.65,22.75,6.8,6.8,0.1,0.1,17.3559,22.6049,
+2,20,2,7,96,1.0,512,2,352,success,0,197.1038,6,4,29.45,29.6,22.55,22.7,6.8,6.8,0.1,0.1,17.3854,22.7051,
+3,20,2,7,96,1.0,512,2,352,success,0,196.7354,6,4,29.8,29.725,22.9,22.825,6.8,6.8,0.1,0.1,17.1812,22.3581,

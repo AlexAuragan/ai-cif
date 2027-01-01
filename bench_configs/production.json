@@ -1,0 +1,12 @@
+[
+  {
+    "running.workers": 20,
+    "running.threads": 2,
+    "running.battle_lanes": 7,
+    "running.gpu_batch_size": 96,
+    "running.gpu_batch_wait_ms": 1.0,
+    "training.rollout_battles": 512,
+    "ppo.epochs": 2,
+    "ppo.minibatch_size": 352
+  }
+]
